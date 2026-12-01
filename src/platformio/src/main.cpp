@@ -1,29 +1,33 @@
 /*
-  Sistem Kontrol Kecepatan Motor DC dengan PID Berbasis ESP32 dan FreeRTOS
-  Konfigurasi: tombol + 7-segment, UART, WiFi (web + WebSocket), disimpan di flash (NVS)
+  ESP32 + FreeRTOS DC Motor PID Speed Controller
+  Interfaces: Physical buttons + 4-digit 7-segment display, UART CLI,
+              WiFi Web Dashboard (HTTP + WebSockets), and NVS persistence.
 
   Hardware:
-    ESP32 DevKit V1 (30 pin), L298N, motor JGA25-370 12V dengan encoder Hall,
-    display 7-segment 4 digit 12 pin (multiplexing langsung ke GPIO), 3 tombol (+1 opsional arah).
+    ESP32 DevKit V1 (30-pin), L298N motor driver, JGA25-370 12V DC gearmotor
+    with Hall quadrature encoder, 4-digit 12-pin 7-segment display (direct GPIO
+    multiplexing), and 3 push buttons (+1 optional direction button).
 
-  Library tambahan (PlatformIO lib_deps / Arduino Library Manager):
-    "WebSockets" oleh Markus Sattler (WebSocketsServer.h)
+  External Library (PlatformIO lib_deps / Arduino Library Manager):
+    "WebSockets" by Markus Sattler (WebSocketsServer.h)
 
-  Perintah UART (115200 baud, akhiri dengan Enter). Perintah yang sama bisa dikirim dari web.
-    HELP, GET, SET SP|KP|KI|KD|MAXPWM|CPR <nilai>, SAVE, DEFAULT,
-    SSID <nama>, PASS <password>, WIFICLEAR, RESTART, ENC, ENCZERO, STATS,
+  UART / WebSocket Commands (115200 baud, terminate with Enter):
+    HELP, GET, SET SP|KP|KI|KD|MAXPWM|CPR <value>, SAVE, DEFAULT,
+    SSID <name>, PASS <password>, WIFICLEAR, RESTART, ENC, ENCZERO, STATS,
     BTNMON, OPEN <0..1023>|OFF, VAR [1..4], DIR [FWD|REV]
 
-  Putar arah: tombol "Arah" di web, perintah DIR (membalik) / DIR FWD / DIR REV, atau tombol fisik
-  di GPIO36 (VP) dengan pull-up 10k ke 3V3 (matikan lewat ENABLE_DIR_BUTTON 0 kalau tidak dipasang).
-  Motor dimatikan dan ditunggu berhenti dulu sebelum arah dibalik. Arah tidak disimpan ke flash
-  (setelah restart selalu maju).
+  Direction Reversal:
+    Triggered via the Web Dashboard button, the DIR CLI command, or an optional
+    physical button on GPIO36 (VP) with an external 10 kOhm pull-up to 3V3
+    (set ENABLE_DIR_BUTTON to 0 if not installed). PWM is set to 0 and the motor
+    is allowed to stop before IN1/IN2 are toggled. Direction resets to Forward
+    on reboot and is not persisted to flash.
 
-  Variasi demo (Kp/Ki/Kd siap pakai untuk video), tiga cara memilih:
-    1. Web: tombol "Variasi demo" 1..4 di kartu Setpoint
-    2. UART/web: perintah VAR 1 .. VAR 4 (VAR saja = daftar variasi)
-    3. Tombol fisik: saat mode RUN (bukan mode edit), UP = variasi berikutnya, DOWN = sebelumnya
-  Nilai tiap variasi bisa diubah di tabel PID_VARIANTS di bawah. Setpoint tidak ikut berubah.
+  PID Profiles (preset Kp/Ki/Kd tuning sets), selectable via:
+    1. Web Dashboard: "PID Profiles" buttons (1..4) in the control panel
+    2. UART / WebSocket: VAR 1 .. VAR 4 (VAR with no argument lists profiles)
+    3. Physical buttons: in RUN mode, UP = next profile, DOWN = previous profile
+  Profile gains can be customized in PID_PROFILES below. Setpoint is preserved.
 */
 
 #include <Arduino.h>
@@ -37,17 +41,17 @@
 #endif
 #include "soc/gpio_reg.h"
 
-// ===================== Definisi Pin =====================
-#define PIN_MOTOR_ENA      2    // L298N ENA (PWM), jumper ENA dilepas
+// ===================== Pin Definitions =====================
+#define PIN_MOTOR_ENA      2    // L298N ENA (PWM); remove ENA jumper
 #define PIN_MOTOR_IN1      26   // L298N IN1
 #define PIN_MOTOR_IN2      27   // L298N IN2
-#define PIN_ENCODER_A      18   // Encoder kanal A (kuning)
-#define PIN_ENCODER_B      19   // Encoder kanal B (hijau)
-#define PIN_BUTTON_MODE    34   // Input-only, wajib pull-up 10k ke 3V3
-#define PIN_BUTTON_UP      35   // Input-only, wajib pull-up 10k ke 3V3
-#define PIN_BUTTON_DOWN    39   // (VN) Input-only, wajib pull-up 10k ke 3V3
-#define ENABLE_DIR_BUTTON  1    // 1 = tombol putar arah terpasang di GPIO36 (VP), 0 = tidak ada
-#define PIN_BUTTON_DIR     36   // (VP) Tombol putar arah, wajib pull-up 10k ke 3V3
+#define PIN_ENCODER_A      18   // Encoder channel A (yellow)
+#define PIN_ENCODER_B      19   // Encoder channel B (green)
+#define PIN_BUTTON_MODE    34   // Input-only; requires external 10 kOhm pull-up to 3V3
+#define PIN_BUTTON_UP      35   // Input-only; requires external 10 kOhm pull-up to 3V3
+#define PIN_BUTTON_DOWN    39   // (VN) Input-only; requires external 10 kOhm pull-up to 3V3
+#define ENABLE_DIR_BUTTON  1    // 1 = direction button installed on GPIO36 (VP), 0 = disabled
+#define PIN_BUTTON_DIR     36   // (VP) Input-only; requires external 10 kOhm pull-up to 3V3
 
 //                               A   B   C   D   E   F   G   DP
 static const uint8_t SEGMENT_PINS[8] = {22, 5, 14, 4, 15, 21, 32, 13};
@@ -66,9 +70,9 @@ static const uint8_t DIGIT_PINS[4]   = {23, 17, 16, 33};
   };
 #endif
 
-// Display: common cathode, pin digit langsung ke GPIO (tanpa transistor)
+// Display configuration: common cathode, digit pins driven directly by GPIO
 #define DISPLAY_COMMON_ANODE    0   // 0 = common cathode, 1 = common anode
-#define DISPLAY_USE_TRANSISTOR  0   // 0 = pin digit langsung ke display, 1 = lewat transistor
+#define DISPLAY_USE_TRANSISTOR  0   // 0 = direct GPIO, 1 = transistor driver
 
 #if DISPLAY_COMMON_ANODE
   #define SEGMENT_ON  LOW
@@ -78,8 +82,8 @@ static const uint8_t DIGIT_PINS[4]   = {23, 17, 16, 33};
   #define SEGMENT_OFF LOW
 #endif
 
-// Tanpa transistor: common cathode -> digit aktif LOW, common anode -> digit aktif HIGH.
-// Dengan transistor (NPN untuk CC, PNP untuk CA): CC -> HIGH, CA -> LOW.
+// Direct GPIO: common cathode -> active LOW digit, common anode -> active HIGH digit.
+// Transistor driver (NPN for CC, PNP for CA): CC -> HIGH, CA -> LOW.
 #if (DISPLAY_COMMON_ANODE && DISPLAY_USE_TRANSISTOR) || (!DISPLAY_COMMON_ANODE && !DISPLAY_USE_TRANSISTOR)
   #define DIGIT_ON  LOW
   #define DIGIT_OFF HIGH
@@ -88,20 +92,20 @@ static const uint8_t DIGIT_PINS[4]   = {23, 17, 16, 33};
   #define DIGIT_OFF LOW
 #endif
 
-// ===================== Parameter Sistem =====================
+// ===================== System Parameters =====================
 #define PWM_FREQUENCY_HZ           5000
 #define PWM_RESOLUTION_BITS        10
 #define PWM_MAX_DUTY               1023
 #define PID_LOOP_PERIOD_MS         20
 #define DISPLAY_REFRESH_PERIOD_MS  2
-#define RPM_FILTER_ALPHA           0.3f    // Koefisien filter low-pass RPM (0..1)
-#define CONFIG_SAVE_DELAY_MS       2000    // Simpan ke flash 2 s setelah perubahan terakhir
+#define RPM_FILTER_ALPHA           0.3f    // Exponential low-pass filter factor (0..1)
+#define CONFIG_SAVE_DELAY_MS       2000    // Debounced flash write delay after last edit
 #define WIFI_CONNECT_TIMEOUT_MS    15000
 #define WIFI_AP_SSID               "MotorPID-Setup"
 #define WIFI_AP_PASSWORD           "motorpid123"
 #define CONFIG_VERSION             1
-#define DIR_CHANGE_MIN_STOP_MS     400     // Motor dimatikan minimal selama ini sebelum arah dibalik
-#define DIR_CHANGE_MAX_STOP_MS     3000    // Batas tunggu jika RPM tidak turun
+#define DIR_CHANGE_MIN_STOP_MS     400     // Minimum coast-down time before reversing
+#define DIR_CHANGE_MAX_STOP_MS     3000    // Maximum stop wait timeout if RPM remains nonzero
 #define BUTTON_DEBOUNCE_MS         30
 #define BUTTON_LONG_PRESS_MS       1500
 #define BUTTON_REPEAT_DELAY_MS     500
@@ -109,15 +113,15 @@ static const uint8_t DIGIT_PINS[4]   = {23, 17, 16, 33};
 #define UI_EDIT_TIMEOUT_MS         15000
 #define UI_LABEL_DURATION_MS       800
 
-// ===================== Konfigurasi Persisten (NVS) =====================
+// ===================== Persistent Configuration (NVS) =====================
 struct SystemConfig {
   uint16_t version;
-  float    setpointRpm;       // Setpoint RPM poros output
+  float    setpointRpm;       // Output shaft target speed (RPM)
   float    kp;
   float    ki;
   float    kd;
-  uint16_t maxPwmDuty;        // Batas duty PWM (0..1023)
-  uint16_t encoderCpr;        // Hitungan encoder per putaran poros output (mode x4)
+  uint16_t maxPwmDuty;        // PWM duty limit (0..1023)
+  uint16_t encoderCpr;        // Quadrature (4x) ticks per output shaft revolution
   char     wifiSsid[33];
   char     wifiPassword[65];
   uint32_t crc32;
@@ -130,7 +134,7 @@ volatile uint32_t configChangedAtMs    = 0;
 volatile uint32_t scheduledRestartAtMs = 0;
 Preferences       nvsPreferences;
 
-// ===================== Status Bersama =====================
+// ===================== Shared Runtime State =====================
 struct MotorStatus {
   float currentRpm;
   float setpointRpm;
@@ -155,17 +159,17 @@ TaskHandle_t webTaskHandle     = NULL;
 TaskHandle_t configTaskHandle  = NULL;
 
 volatile bool isAccessPointMode      = false;
-volatile bool isButtonMonitorEnabled = false;   // Tampilkan status mentah tombol di Serial (BTNMON)
-volatile int  openLoopPwmDuty        = -1;      // >= 0: PWM tetap tanpa PID (OPEN), -1: PID aktif
+volatile bool isButtonMonitorEnabled = false;   // Periodic raw button logging on Serial (BTNMON)
+volatile int  openLoopPwmDuty        = -1;      // >= 0: fixed open-loop PWM (OPEN), -1: PID active
 
-volatile bool     isDirectionReverse        = false;  // Arah aktif: false = maju, true = mundur
-volatile bool     requestedDirectionReverse = false;  // Arah yang diminta (dieksekusi aman oleh pidControlTask)
-volatile uint32_t dirLabelUntilMs           = 0;      // Display menampilkan "d   F/r" sampai waktu ini
+volatile bool     isDirectionReverse        = false;  // Active direction: false = Forward, true = Reverse
+volatile bool     requestedDirectionReverse = false;  // Requested direction (executed safely in pidControlTask)
+volatile uint32_t dirLabelUntilMs           = 0;      // Display shows "d   F" or "d   r" until this timestamp
 
 WebServer        httpServer(80);
 WebSocketsServer webSocketServer(81);
 
-// ===================== UI (Tombol + Display) =====================
+// ===================== Local UI (Buttons + 7-Segment) =====================
 enum UiMode : uint8_t {
   UI_MODE_RUN  = 0,
   UI_MODE_EDIT = 1
@@ -179,28 +183,28 @@ volatile uint32_t lastUiActivityMs   = 0;
 static const char* PARAM_KEYS[4]  = {"SP", "KP", "KI", "KD"};
 static const float PARAM_STEPS[4] = {1.0f, 0.1f, 0.5f, 0.01f};
 
-// ===================== Variasi Demo PID =====================
-// Ubah angka di tabel ini sesuai hasil tuning motor.
-#define PID_VARIANT_COUNT 4
+// ===================== PID Profiles =====================
+// Customize these gains to match your motor tuning characteristics.
+#define PID_PROFILE_COUNT 4
 
-struct PidVariant {
+struct PidProfile {
   const char* name;
   float kp;
   float ki;
   float kd;
 };
 
-static const PidVariant PID_VARIANTS[PID_VARIANT_COUNT] = {
-  {"P saja",      4.0f,  0.0f, 0.00f},   // Galat keadaan tunak terlihat
-  {"PI",          4.0f, 15.0f, 0.00f},   // Galat tunak hilang
-  {"Gain besar", 20.0f, 60.0f, 0.00f},   // Overshoot / osilasi
-  {"PID + D",    20.0f, 60.0f, 0.05f},   // D meredam osilasi
+static const PidProfile PID_PROFILES[PID_PROFILE_COUNT] = {
+  {"P-Only",       4.0f,  0.0f, 0.00f},   // Proportional only: steady-state error visible
+  {"PI-Tuned",     4.0f, 15.0f, 0.00f},   // Tuned PI: eliminates steady-state error
+  {"PI-HighGain", 20.0f, 60.0f, 0.00f},   // High-gain PI: underdamped overshoot / oscillation
+  {"PID-Damped",  20.0f, 60.0f, 0.05f},   // Full PID: derivative action damps oscillation
 };
 
-volatile uint8_t  activeVariantIndex  = 0;      // 0 = tidak ada variasi aktif, 1..4 = variasi aktif
-volatile uint32_t variantLabelUntilMs = 0;      // Display menampilkan "A   n" sampai waktu ini
+volatile uint8_t  activeProfileIndex  = 0;      // 0 = custom gains, 1..4 = active profile
+volatile uint32_t profileLabelUntilMs = 0;      // Display shows "A   n" until this timestamp
 
-// Font 7-segment: bit0..6 = A..G, bit7 = DP
+// 7-segment font encoding: bit0..6 = A..G, bit7 = DP
 static const uint8_t SEVEN_SEG_DIGITS[10] = {
   0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
 };
@@ -212,7 +216,7 @@ static const uint8_t SEVEN_SEG_PARAM_LABELS[4][4] = {
   {0x5E, 0x00, 0x00, 0x00},   // "d"
 };
 
-// ===================== Utilitas Konfigurasi & Status =====================
+// ===================== Configuration & Status Helpers =====================
 uint32_t calculateCrc32(const uint8_t* data, size_t length) {
   uint32_t crc = 0xFFFFFFFF;
   for (size_t i = 0; i < length; i++) {
@@ -233,12 +237,12 @@ void loadDefaultConfig(SystemConfig& config, bool preserveWifi) {
   }
   memset(&config, 0, sizeof(config));
   config.version     = CONFIG_VERSION;
-  config.setpointRpm = 0.0f;    // Setpoint awal 0 supaya motor tidak langsung berputar
+  config.setpointRpm = 0.0f;    // Default setpoint is 0 to prevent unexpected startup rotation
   config.kp          = 4.0f;
   config.ki          = 15.0f;
   config.kd          = 0.0f;
   config.maxPwmDuty  = PWM_MAX_DUTY;
-  config.encoderCpr  = 1980;    // 11 pulsa x 4 (quadrature) x rasio gear ~45. Kalibrasi dengan ENC.
+  config.encoderCpr  = 1980;    // 11 PPR x 4 (quadrature) x ~45 gear ratio; calibrate with ENC
   if (preserveWifi) {
     memcpy(config.wifiSsid, savedSsid, sizeof(savedSsid));
     memcpy(config.wifiPassword, savedPassword, sizeof(savedPassword));
@@ -276,10 +280,10 @@ void loadConfigFromFlash() {
     systemConfig = loadedConfig;
     systemConfig.wifiSsid[32]     = 0;
     systemConfig.wifiPassword[64] = 0;
-    Serial.println("Konfigurasi dimuat dari flash.");
+    Serial.println("Configuration loaded from NVS flash.");
   } else {
     loadDefaultConfig(systemConfig, false);
-    Serial.println("Konfigurasi di flash kosong/tidak valid, memakai nilai default.");
+    Serial.println("NVS configuration empty or invalid; loaded default values.");
   }
 }
 
@@ -293,7 +297,7 @@ void saveConfigToFlash() {
     nvsPreferences.end();
   }
   isConfigDirty = false;
-  Serial.println("Konfigurasi disimpan ke flash.");
+  Serial.println("Configuration saved to NVS flash.");
 }
 
 bool setConfigParameter(String key, float value, String& responseMessage) {
@@ -308,12 +312,12 @@ bool setConfigParameter(String key, float value, String& responseMessage) {
   else if (key == "MAXPWM") { minVal = 0; maxVal = PWM_MAX_DUTY; }
   else if (key == "CPR")    { minVal = 1; maxVal = 60000; }
   else {
-    responseMessage = "ERR parameter tidak dikenal";
+    responseMessage = "ERR unknown parameter";
     return false;
   }
 
   if (isnan(value) || value < minVal || value > maxVal) {
-    responseMessage = "ERR " + key + " harus " + String(minVal, 2) + " .. " + String(maxVal, 2);
+    responseMessage = "ERR " + key + " must be in range " + String(minVal, 2) + " .. " + String(maxVal, 2);
     return false;
   }
 
@@ -327,7 +331,7 @@ bool setConfigParameter(String key, float value, String& responseMessage) {
   xSemaphoreGive(configMutex);
 
   if (key == "KP" || key == "KI" || key == "KD") {
-    activeVariantIndex = 0;   // Gain diubah manual: tidak ada variasi aktif
+    activeProfileIndex = 0;   // Manual gain override clears active profile selection
   }
   markConfigDirty();
   responseMessage = "OK " + key + "=" + String(value, 3);
@@ -344,33 +348,33 @@ float getEditableParamValue(uint8_t paramIndex) {
   }
 }
 
-// Terapkan variasi 1..PID_VARIANT_COUNT. Hanya Kp/Ki/Kd yang berubah, setpoint tetap.
-// Tidak otomatis disimpan ke flash (ketik SAVE kalau mau disimpan).
-bool applyPidVariant(uint8_t variantNumber) {
-  if (variantNumber < 1 || variantNumber > PID_VARIANT_COUNT) return false;
-  const PidVariant& variant = PID_VARIANTS[variantNumber - 1];
+// Applies PID profile 1..PID_PROFILE_COUNT. Updates Kp/Ki/Kd while preserving setpoint.
+// Does not auto-save to flash; send SAVE to persist.
+bool applyPidProfile(uint8_t profileNumber) {
+  if (profileNumber < 1 || profileNumber > PID_PROFILE_COUNT) return false;
+  const PidProfile& profile = PID_PROFILES[profileNumber - 1];
   xSemaphoreTake(configMutex, portMAX_DELAY);
-  systemConfig.kp = variant.kp;
-  systemConfig.ki = variant.ki;
-  systemConfig.kd = variant.kd;
+  systemConfig.kp = profile.kp;
+  systemConfig.ki = profile.ki;
+  systemConfig.kd = profile.kd;
   xSemaphoreGive(configMutex);
 
-  activeVariantIndex  = variantNumber;
-  variantLabelUntilMs = millis() + UI_LABEL_DURATION_MS;
+  activeProfileIndex  = profileNumber;
+  profileLabelUntilMs = millis() + UI_LABEL_DURATION_MS;
   return true;
 }
 
-void cyclePidVariant(int stepDirection) {
-  int nextVariant;
-  if (activeVariantIndex == 0) {
-    nextVariant = (stepDirection > 0) ? 1 : PID_VARIANT_COUNT;
+void cyclePidProfile(int stepDirection) {
+  int nextProfile;
+  if (activeProfileIndex == 0) {
+    nextProfile = (stepDirection > 0) ? 1 : PID_PROFILE_COUNT;
   } else {
-    nextVariant = ((activeVariantIndex - 1 + stepDirection + PID_VARIANT_COUNT) % PID_VARIANT_COUNT) + 1;
+    nextProfile = ((activeProfileIndex - 1 + stepDirection + PID_PROFILE_COUNT) % PID_PROFILE_COUNT) + 1;
   }
-  applyPidVariant((uint8_t)nextVariant);
+  applyPidProfile((uint8_t)nextProfile);
 }
 
-// Membalik pin IN1/IN2. Hanya dipanggil dari pidControlTask saat output PWM sedang 0.
+// Updates L298N IN1/IN2 direction pins. Called exclusively from pidControlTask while PWM is 0.
 void applyMotorDirectionPins(bool reverse) {
   digitalWrite(PIN_MOTOR_IN1, reverse ? LOW : HIGH);
   digitalWrite(PIN_MOTOR_IN2, reverse ? HIGH : LOW);
@@ -414,8 +418,8 @@ void writeMotorPwm(uint32_t dutyCycle) {
 #endif
 }
 
-// ===================== ISR =====================
-// Tabel dekoder quadrature x4: indeks = (state_lama << 2) | state_baru
+// ===================== Interrupt Service Routines =====================
+// 4x quadrature state transition lookup table: index = (prevState << 2) | currentState
 static const int8_t DRAM_ATTR QUADRATURE_DECODE_TABLE[16] = {
   0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0
 };
@@ -431,8 +435,8 @@ void IRAM_ATTR encoderIsr() {
   portEXIT_CRITICAL_ISR(&encoderSpinlock);
 }
 
-// ISR tombol hanya membangunkan task tombol. Keadaan tombol dibaca ulang oleh task,
-// jadi interrupt palsu (GPIO36/39 saat WiFi aktif) tidak menyebabkan masalah.
+// Button ISR only notifies buttonInputTask. Pin levels are re-read and debounced
+// in the task, preventing spurious interrupts on GPIO36/39 during WiFi activity.
 void IRAM_ATTR buttonIsr() {
   if (buttonTaskHandle == NULL) return;
   BaseType_t higherPriorityTaskWoken = pdFALSE;
@@ -440,14 +444,14 @@ void IRAM_ATTR buttonIsr() {
   if (higherPriorityTaskWoken) portYIELD_FROM_ISR();
 }
 
-// ===================== Task PID =====================
+// ===================== PID Control Task =====================
 void pidControlTask(void*) {
-  TickType_t   lastWakeTick   = xTaskGetTickCount();
-  uint32_t     lastCycleUs    = micros();
-  float        integralTerm   = 0.0f;
-  float        filteredRpm    = 0.0f;
+  TickType_t   lastWakeTick    = xTaskGetTickCount();
+  uint32_t     lastCycleUs     = micros();
+  float        integralTerm    = 0.0f;
+  float        filteredRpm     = 0.0f;
   float        prevFilteredRpm = 0.0f;
-  SystemConfig activeConfig   = getConfigCopy();
+  SystemConfig activeConfig    = getConfigCopy();
 
   const uint32_t targetPeriodUs = PID_LOOP_PERIOD_MS * 1000UL;
   bool           isWaitingStop  = false;
@@ -469,7 +473,7 @@ void pidControlTask(void*) {
     encoderDeltaTicks = 0;
     portEXIT_CRITICAL(&encoderSpinlock);
 
-    // Ambil konfigurasi terbaru tanpa menunggu; kalau mutex sedang dipakai, pakai salinan lama
+    // Non-blocking config read; reuse cached copy if mutex is currently held
     if (xSemaphoreTake(configMutex, 0) == pdTRUE) {
       activeConfig = systemConfig;
       xSemaphoreGive(configMutex);
@@ -478,11 +482,12 @@ void pidControlTask(void*) {
     float dtSeconds = periodUs / 1e6f;
     if (dtSeconds <= 0.0f) dtSeconds = PID_LOOP_PERIOD_MS / 1000.0f;
 
-    // Nilai absolut: arah putar ditangani terpisah oleh IN1/IN2, sehingga polaritas kabel encoder tidak berpengaruh
+    // Absolute speed magnitude: rotation direction is controlled via IN1/IN2,
+    // making the speed controller invariant to encoder channel wiring polarity.
     float rawRpm = fabsf((float)deltaTicks) / (float)activeConfig.encoderCpr * 60.0f / dtSeconds;
     filteredRpm += RPM_FILTER_ALPHA * (rawRpm - filteredRpm);
 
-    // Ganti arah: PWM dimatikan sampai motor berhenti, baru IN1/IN2 dibalik, lalu PID jalan lagi
+    // Safe direction reversal: cut PWM to 0 until motor stops, toggle IN1/IN2, then resume PID
     bool isChangingDirection = (requestedDirectionReverse != isDirectionReverse);
     if (isChangingDirection) {
       if (!isWaitingStop) {
@@ -503,9 +508,9 @@ void pidControlTask(void*) {
 
     float controlOutput = 0.0f;
     if (isChangingDirection) {
-      integralTerm = 0.0f;   // PWM tetap 0 selama menunggu berhenti
+      integralTerm = 0.0f;   // Keep PWM at 0 while waiting for motor stop
     } else if (openLoopPwmDuty >= 0) {
-      integralTerm  = 0.0f;  // Mode uji open-loop tanpa PID
+      integralTerm  = 0.0f;  // Open-loop test mode (PID bypassed)
       int manualPwm = openLoopPwmDuty;
       controlOutput = (float)(manualPwm > PWM_MAX_DUTY ? PWM_MAX_DUTY : manualPwm);
     } else if (activeConfig.setpointRpm < 0.5f) {
@@ -517,7 +522,7 @@ void pidControlTask(void*) {
       float nextIntegral    = integralTerm + activeConfig.ki * errorRpm * dtSeconds;
       float unclampedOutput = proportionalOut + nextIntegral + derivativeOut;
 
-      // Anti-windup: integral tidak ditambah jika output sudah jenuh ke arah yang sama
+      // Conditional-integration anti-windup
       bool isSaturatedHigh = (unclampedOutput > activeConfig.maxPwmDuty) && (errorRpm > 0.0f);
       bool isSaturatedLow  = (unclampedOutput < 0.0f) && (errorRpm < 0.0f);
       if (!isSaturatedHigh && !isSaturatedLow) {
@@ -534,7 +539,7 @@ void pidControlTask(void*) {
   }
 }
 
-// ===================== Task Tombol =====================
+// ===================== Button Input Task =====================
 void adjustSelectedParameter(int stepDirection) {
   uint8_t paramIndex = selectedParamIndex;
   float   stepSize   = PARAM_STEPS[paramIndex];
@@ -560,7 +565,7 @@ void buttonInputTask(void*) {
   ButtonState buttons[BUTTON_COUNT];
 
   for (;;) {
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));   // Bangun karena interrupt atau tiap 10 ms
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));   // Wake on interrupt or 10 ms poll interval
     uint32_t nowMs = millis();
 
     for (int i = 0; i < BUTTON_COUNT; i++) {
@@ -575,19 +580,19 @@ void buttonInputTask(void*) {
         buttons[i].stablePressed = isRawPressed;
         lastUiActivityMs = nowMs;
 
-        if (isRawPressed) {                                    // Baru ditekan
+        if (isRawPressed) {                                    // Press edge
           buttons[i].pressedAtMs      = nowMs;
           buttons[i].lastRepeatMs     = nowMs;
           buttons[i].longPressHandled = false;
 
           if (i == 3) {
-            toggleMotorDirection();                            // Tombol putar arah (jika dipasang)
+            toggleMotorDirection();                            // Optional direction button
           } else if (i != 0 && currentUiMode == UI_MODE_EDIT) {
             adjustSelectedParameter(i == 1 ? 1 : -1);
           } else if (i != 0 && currentUiMode == UI_MODE_RUN) {
-            cyclePidVariant(i == 1 ? 1 : -1);                  // Mode RUN: pilih variasi demo
+            cyclePidProfile(i == 1 ? 1 : -1);                  // RUN mode: cycle PID profiles
           }
-        } else if (i == 0 && !buttons[i].longPressHandled) {   // MODE dilepas sebelum 1,5 s: tekan singkat
+        } else if (i == 0 && !buttons[i].longPressHandled) {   // Short press release on MODE
           if (currentUiMode == UI_MODE_RUN) {
             currentUiMode      = UI_MODE_EDIT;
             selectedParamIndex = 0;
@@ -598,19 +603,19 @@ void buttonInputTask(void*) {
         }
       }
 
-      if (buttons[i].stablePressed) {                          // Sedang ditahan
+      if (buttons[i].stablePressed) {                          // Held state
         if (i == 0 && !buttons[i].longPressHandled &&
             nowMs - buttons[i].pressedAtMs >= BUTTON_LONG_PRESS_MS) {
           buttons[i].longPressHandled = true;
           if (currentUiMode == UI_MODE_EDIT) {
             currentUiMode = UI_MODE_RUN;
-            xTaskNotifyGive(configTaskHandle);                 // Keluar dan simpan ke flash
+            xTaskNotifyGive(configTaskHandle);                 // Exit EDIT mode and flush to flash
           }
         }
         if ((i == 1 || i == 2) && currentUiMode == UI_MODE_EDIT &&
             nowMs - buttons[i].pressedAtMs > BUTTON_REPEAT_DELAY_MS &&
             nowMs - buttons[i].lastRepeatMs >= BUTTON_REPEAT_INTERVAL_MS) {
-          adjustSelectedParameter(i == 1 ? 1 : -1);            // Tahan untuk ulang otomatis
+          adjustSelectedParameter(i == 1 ? 1 : -1);            // Auto-repeat while held
           buttons[i].lastRepeatMs = nowMs;
         }
       }
@@ -622,7 +627,7 @@ void buttonInputTask(void*) {
   }
 }
 
-// ===================== Task Display =====================
+// ===================== 7-Segment Display Task =====================
 void encodeIntegerToSegments(int value, uint8_t* segmentBuffer) {
   if (value < 0) value = 0;
   if (value > 9999) value = 9999;
@@ -637,13 +642,13 @@ void encodeIntegerToSegments(int value, uint8_t* segmentBuffer) {
 
 void encodeFloatToSegments(float value, uint8_t* segmentBuffer) {
   if (value < 0.0f) value = 0.0f;
-  if (value < 99.995f) {                                       // 2 desimal: "0.80", "12.50"
+  if (value < 99.995f) {                                       // 2 decimals: "0.80", "12.50"
     int scaled = (int)lroundf(value * 100.0f);
     segmentBuffer[0] = (scaled >= 1000) ? SEVEN_SEG_DIGITS[scaled / 1000] : 0;
     segmentBuffer[1] = SEVEN_SEG_DIGITS[(scaled / 100) % 10] | 0x80;
     segmentBuffer[2] = SEVEN_SEG_DIGITS[(scaled / 10) % 10];
     segmentBuffer[3] = SEVEN_SEG_DIGITS[scaled % 10];
-  } else if (value < 999.95f) {                                // 1 desimal: "150.5"
+  } else if (value < 999.95f) {                                // 1 decimal: "150.5"
     int scaled = (int)lroundf(value * 10.0f);
     segmentBuffer[0] = (scaled >= 1000) ? SEVEN_SEG_DIGITS[scaled / 1000] : 0;
     segmentBuffer[1] = SEVEN_SEG_DIGITS[(scaled / 100) % 10];
@@ -656,14 +661,14 @@ void encodeFloatToSegments(float value, uint8_t* segmentBuffer) {
 
 void buildDisplayBuffer(uint8_t* segmentBuffer) {
   uint32_t nowMs = millis();
-  if (nowMs < variantLabelUntilMs) {                           // Sebentar tampilkan "A   n" saat ganti variasi
+  if (nowMs < profileLabelUntilMs) {                           // Briefly show "A   n" on profile switch
     segmentBuffer[0] = 0x77;
     segmentBuffer[1] = 0;
     segmentBuffer[2] = 0;
-    segmentBuffer[3] = SEVEN_SEG_DIGITS[activeVariantIndex % 10];
+    segmentBuffer[3] = SEVEN_SEG_DIGITS[activeProfileIndex % 10];
     return;
   }
-  if (nowMs < dirLabelUntilMs) {                               // Sebentar tampilkan "d   F" (maju) / "d   r" (mundur)
+  if (nowMs < dirLabelUntilMs) {                               // Briefly show "d   F" (Fwd) / "d   r" (Rev)
     segmentBuffer[0] = 0x5E;
     segmentBuffer[1] = 0;
     segmentBuffer[2] = 0;
@@ -694,7 +699,7 @@ void displayMultiplexTask(void*) {
   for (;;) {
     vTaskDelayUntil(&lastWakeTick, pdMS_TO_TICKS(DISPLAY_REFRESH_PERIOD_MS));
     if (refreshCounter++ % 50 == 0) {
-      buildDisplayBuffer(segmentBuffer);                       // Isi diperbarui tiap 100 ms
+      buildDisplayBuffer(segmentBuffer);                       // Refresh display values every 100 ms
     }
     for (int d = 0; d < 4; d++) digitalWrite(DIGIT_PINS[d], DIGIT_OFF);
     for (int s = 0; s < 8; s++) {
@@ -705,7 +710,7 @@ void displayMultiplexTask(void*) {
   }
 }
 
-// ===================== Perintah (UART dan WebSocket) =====================
+// ===================== Command Processor (UART & WebSocket) =====================
 String processCommand(String rawInput) {
   rawInput.trim();
   if (rawInput.length() == 0) return "";
@@ -717,8 +722,8 @@ String processCommand(String rawInput) {
   args.trim();
 
   if (command == "HELP") {
-    return "Perintah: GET | SET SP|KP|KI|KD|MAXPWM|CPR <nilai> | SAVE | DEFAULT | "
-           "SSID <nama> | PASS <password> | WIFICLEAR | RESTART | ENC | ENCZERO | STATS | BTNMON | OPEN <0..1023>|OFF | VAR [1..4] | DIR [FWD|REV]";
+    return "Commands: GET | SET SP|KP|KI|KD|MAXPWM|CPR <value> | SAVE | DEFAULT | "
+           "SSID <name> | PASS <password> | WIFICLEAR | RESTART | ENC | ENCZERO | STATS | BTNMON | OPEN <0..1023>|OFF | VAR [1..4] | DIR [FWD|REV]";
   }
   if (command == "GET") {
     SystemConfig config         = getConfigCopy();
@@ -728,52 +733,52 @@ String processCommand(String rawInput) {
              "SP=%.1f KP=%.3f KI=%.3f KD=%.3f MAXPWM=%u CPR=%u SSID=%s RPM=%.1f PWM=%d",
              config.setpointRpm, config.kp, config.ki, config.kd,
              config.maxPwmDuty, config.encoderCpr,
-             config.wifiSsid[0] ? config.wifiSsid : "(kosong)",
+             config.wifiSsid[0] ? config.wifiSsid : "(none)",
              statusSnapshot.currentRpm, statusSnapshot.pwmDuty);
     return String(buffer);
   }
   if (command == "SET") {
     int argSpaceIdx = args.indexOf(' ');
-    if (argSpaceIdx < 0) return "ERR format: SET <PARAM> <nilai>";
+    if (argSpaceIdx < 0) return "ERR syntax: SET <PARAM> <value>";
     String paramKey = args.substring(0, argSpaceIdx);
     String paramVal = args.substring(argSpaceIdx + 1);
     paramVal.trim();
-    if (paramVal.length() == 0) return "ERR nilai kosong";
+    if (paramVal.length() == 0) return "ERR missing value";
     String responseMessage;
     setConfigParameter(paramKey, paramVal.toFloat(), responseMessage);
     return responseMessage;
   }
   if (command == "SAVE") {
     saveConfigToFlash();
-    return "OK disimpan";
+    return "OK saved to flash";
   }
   if (command == "DEFAULT") {
     xSemaphoreTake(configMutex, portMAX_DELAY);
     loadDefaultConfig(systemConfig, true);
     xSemaphoreGive(configMutex);
-    activeVariantIndex = 0;
+    activeProfileIndex = 0;
     markConfigDirty();
-    return "OK nilai default dipakai (WiFi tidak diubah)";
+    return "OK defaults restored (WiFi credentials preserved)";
   }
   if (command == "SSID") {
-    if (args.length() == 0 || args.length() > 32) return "ERR SSID 1..32 karakter";
+    if (args.length() == 0 || args.length() > 32) return "ERR SSID must be 1..32 characters";
     xSemaphoreTake(configMutex, portMAX_DELAY);
     strncpy(systemConfig.wifiSsid, args.c_str(), 32);
     systemConfig.wifiSsid[32] = 0;
     xSemaphoreGive(configMutex);
     markConfigDirty();
-    return "OK SSID diubah. Ketik SAVE lalu RESTART.";
+    return "OK SSID updated. Send SAVE then RESTART.";
   }
   if (command == "PASS") {
     if (args.length() > 64 || (args.length() > 0 && args.length() < 8)) {
-      return "ERR password 8..64 karakter (atau kosong untuk jaringan terbuka)";
+      return "ERR password must be 8..64 characters (or empty for an open network)";
     }
     xSemaphoreTake(configMutex, portMAX_DELAY);
     strncpy(systemConfig.wifiPassword, args.c_str(), 64);
     systemConfig.wifiPassword[64] = 0;
     xSemaphoreGive(configMutex);
     markConfigDirty();
-    return "OK password diubah. Ketik SAVE lalu RESTART.";
+    return "OK password updated. Send SAVE then RESTART.";
   }
   if (command == "WIFICLEAR") {
     xSemaphoreTake(configMutex, portMAX_DELAY);
@@ -782,66 +787,66 @@ String processCommand(String rawInput) {
     xSemaphoreGive(configMutex);
     saveConfigToFlash();
     scheduledRestartAtMs = millis() + 500;
-    return "OK WiFi dihapus, restart ke mode AP...";
+    return "OK WiFi credentials cleared; restarting into AP mode...";
   }
   if (command == "OPEN") {
     if (args.length() == 0 || args.equalsIgnoreCase("OFF")) {
       openLoopPwmDuty = -1;
-      return "OK mode PID aktif kembali";
+      return "OK closed-loop PID resumed";
     }
     int duty = args.toInt();
-    if (duty < 0 || duty > PWM_MAX_DUTY) return "ERR OPEN 0..1023, atau OPEN OFF";
+    if (duty < 0 || duty > PWM_MAX_DUTY) return "ERR OPEN <0..1023> or OPEN OFF";
     openLoopPwmDuty = duty;
-    return "OK PWM tetap " + String(duty) + " (tanpa PID). Ketik OPEN OFF untuk kembali ke PID.";
+    return "OK open-loop PWM=" + String(duty) + " (PID bypassed). Send OPEN OFF to resume PID.";
   }
   if (command == "DIR") {
     String dirArg = args;
     dirArg.toUpperCase();
-    if (dirArg.length() == 0 || dirArg == "TOGGLE")            requestedDirectionReverse = !requestedDirectionReverse;
+    if (dirArg.length() == 0 || dirArg == "TOGGLE")                  requestedDirectionReverse = !requestedDirectionReverse;
     else if (dirArg == "FWD" || dirArg == "F" || dirArg == "MAJU")   requestedDirectionReverse = false;
     else if (dirArg == "REV" || dirArg == "R" || dirArg == "MUNDUR") requestedDirectionReverse = true;
-    else return "ERR DIR FWD | REV (atau DIR saja untuk membalik)";
+    else return "ERR syntax: DIR [FWD|REV]";
 
     if (requestedDirectionReverse == isDirectionReverse) {
-      return String("OK arah tetap ") + (isDirectionReverse ? "MUNDUR" : "MAJU");
+      return String("OK direction unchanged: ") + (isDirectionReverse ? "REVERSE" : "FORWARD");
     }
-    return String("OK arah diminta: ") + (requestedDirectionReverse ? "MUNDUR" : "MAJU") +
-           " (motor berhenti sebentar dulu)";
+    return String("OK direction requested: ") + (requestedDirectionReverse ? "REVERSE" : "FORWARD") +
+           " (stopping motor before reversing)";
   }
   if (command == "VAR") {
     if (args.length() == 0) {
-      String summary = "Variasi: ";
-      for (int i = 0; i < PID_VARIANT_COUNT; i++) {
+      String summary = "Profiles: ";
+      for (int i = 0; i < PID_PROFILE_COUNT; i++) {
         char entryBuf[90];
         snprintf(entryBuf, sizeof(entryBuf), "%d=%s(KP=%.2f KI=%.2f KD=%.2f) ",
-                 i + 1, PID_VARIANTS[i].name,
-                 PID_VARIANTS[i].kp, PID_VARIANTS[i].ki, PID_VARIANTS[i].kd);
+                 i + 1, PID_PROFILES[i].name,
+                 PID_PROFILES[i].kp, PID_PROFILES[i].ki, PID_PROFILES[i].kd);
         summary += entryBuf;
       }
-      summary += "| aktif=" + String((int)activeVariantIndex);
+      summary += "| active=" + String((int)activeProfileIndex);
       return summary;
     }
-    int variantNum = args.toInt();
-    if (!applyPidVariant((uint8_t)variantNum)) {
-      return "ERR VAR 1.." + String(PID_VARIANT_COUNT);
+    int profileNum = args.toInt();
+    if (!applyPidProfile((uint8_t)profileNum)) {
+      return "ERR VAR 1.." + String(PID_PROFILE_COUNT);
     }
     char replyBuf[120];
     snprintf(replyBuf, sizeof(replyBuf), "OK VAR %d (%s): KP=%.3f KI=%.3f KD=%.3f",
-             variantNum, PID_VARIANTS[variantNum - 1].name,
-             PID_VARIANTS[variantNum - 1].kp,
-             PID_VARIANTS[variantNum - 1].ki,
-             PID_VARIANTS[variantNum - 1].kd);
+             profileNum, PID_PROFILES[profileNum - 1].name,
+             PID_PROFILES[profileNum - 1].kp,
+             PID_PROFILES[profileNum - 1].ki,
+             PID_PROFILES[profileNum - 1].kd);
     return String(replyBuf);
   }
   if (command == "BTNMON") {
     isButtonMonitorEnabled = !isButtonMonitorEnabled;
     return isButtonMonitorEnabled
-             ? "Monitor tombol ON (1 = terbaca ditekan). Ketik BTNMON lagi untuk berhenti."
-             : "Monitor tombol OFF";
+             ? "OK button monitor ON (1 = pressed). Send BTNMON again to stop."
+             : "OK button monitor OFF";
   }
   if (command == "RESTART") {
     scheduledRestartAtMs = millis() + 500;
-    return "OK restart...";
+    return "OK restarting...";
   }
   if (command == "ENC") {
     int32_t totalTicks;
@@ -859,8 +864,8 @@ String processCommand(String rawInput) {
   if (command == "STATS") {
     char buffer[400];
     snprintf(buffer, sizeof(buffer),
-             "Periode PID terakhir=%lu us, jitter maks=%lu us | Sisa stack (byte): PID=%u BTN=%u DISP=%u UART=%u WEB=%u CFG=%u | "
-             "Heap bebas=%u | Uptime=%lu s | WiFi=%s IP=%s",
+             "PID period=%lu us, maxJitter=%lu us | Stack HWM (bytes): PID=%u BTN=%u DISP=%u UART=%u WEB=%u CFG=%u | "
+             "FreeHeap=%u | Uptime=%lu s | WiFi=%s IP=%s",
              (unsigned long)pidLastPeriodUs, (unsigned long)pidMaxJitterUs,
              uxTaskGetStackHighWaterMark(pidTaskHandle),
              uxTaskGetStackHighWaterMark(buttonTaskHandle),
@@ -875,7 +880,7 @@ String processCommand(String rawInput) {
     pidMaxJitterUs = 0;
     return String(buffer);
   }
-  return "ERR perintah tidak dikenal, ketik HELP";
+  return "ERR unknown command; send HELP";
 }
 
 void uartCliTask(void*) {
@@ -886,9 +891,9 @@ void uartCliTask(void*) {
     if (isButtonMonitorEnabled && millis() - lastMonitorPrintMs >= 300) {
       lastMonitorPrintMs = millis();
 #if ENABLE_DIR_BUTTON
-      Serial.printf("DIR(D36)=%d  ", digitalRead(PIN_BUTTON_DIR) == LOW);
+      Serial.printf("DIR(GPIO36)=%d  ", digitalRead(PIN_BUTTON_DIR) == LOW);
 #endif
-      Serial.printf("MODE(D34)=%d  UP(D35)=%d  DOWN(D39)=%d\n",
+      Serial.printf("MODE(GPIO34)=%d  UP(GPIO35)=%d  DOWN(GPIO39)=%d\n",
                     digitalRead(PIN_BUTTON_MODE) == LOW,
                     digitalRead(PIN_BUTTON_UP) == LOW,
                     digitalRead(PIN_BUTTON_DOWN) == LOW);
@@ -909,7 +914,7 @@ void uartCliTask(void*) {
   }
 }
 
-// ===================== Task Konfigurasi (Penyimpanan Flash) =====================
+// ===================== Configuration Persistence Task =====================
 void configPersistenceTask(void*) {
   for (;;) {
     bool isForcedSave = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200)) > 0;
@@ -923,9 +928,9 @@ void configPersistenceTask(void*) {
   }
 }
 
-// ===================== Web & WebSocket =====================
+// ===================== Web Dashboard & WebSocket Server =====================
 const char INDEX_HTML[] = R"rawliteral(
-<!DOCTYPE html><html lang="id"><head><meta charset="utf-8">
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Motor PID Dashboard</title>
 <style>
@@ -967,164 +972,188 @@ input[type=number]{width:100%;font:inherit;padding:7px 9px;border-radius:8px;bor
 .kv{display:grid;grid-template-columns:1fr auto;gap:8px 12px;font-size:14px}
 .kv div:nth-child(odd){color:var(--mu)}
 .kv div:nth-child(even){font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
-#log{font-family:ui-monospace,Consolas,monospace;font-size:12px;white-space:pre-wrap;max-height:120px;overflow:auto;color:var(--mu);margin:0}
+#cmdLog{font-family:ui-monospace,Consolas,monospace;font-size:12px;white-space:pre-wrap;max-height:120px;overflow:auto;color:var(--mu);margin:0}
 a{color:var(--rpm)}
 </style></head><body>
 <header>
- <h1>Kontrol Kecepatan Motor DC dengan PID<small>ESP32 + FreeRTOS &middot; dashboard real-time</small></h1>
+ <h1>DC Motor PID Speed Controller<small>ESP32 + FreeRTOS &middot; Real-Time Telemetry Dashboard</small></h1>
  <div class="row">
-  <span class="pill"><span class="dot" id="dot"></span><span id="conn">menghubungkan...</span></span>
-  <button onclick="document.body.classList.toggle('light')">Tema</button>
+  <span class="pill"><span class="dot" id="connDot"></span><span id="connText">Connecting...</span></span>
+  <button onclick="document.body.classList.toggle('light')">Theme</button>
  </div>
 </header>
 <main>
- <div class="card c3"><div class="lbl">Kecepatan aktual</div><div class="big" id="kRpm">0<span>RPM</span></div><div class="sub">terukur dari encoder</div></div>
- <div class="card c3"><div class="lbl">Setpoint</div><div class="big" id="kSp" style="color:var(--sp)">0<span>RPM</span></div><div class="sub">target kecepatan</div></div>
- <div class="card c3"><div class="lbl">Galat</div><div class="big" id="kErr">0<span>RPM</span></div><div class="sub" id="kErrP">0 % dari setpoint</div></div>
- <div class="card c3"><div class="lbl">Output PWM</div><div class="big" id="kPwm">0<span>%</span></div><div class="bar"><i id="pwmBar"></i></div></div>
+ <div class="card c3"><div class="lbl">Actual Speed</div><div class="big" id="kpiRpm">0<span>RPM</span></div><div class="sub">Measured from encoder</div></div>
+ <div class="card c3"><div class="lbl">Setpoint</div><div class="big" id="kpiSetpoint" style="color:var(--sp)">0<span>RPM</span></div><div class="sub">Target speed</div></div>
+ <div class="card c3"><div class="lbl">Tracking Error</div><div class="big" id="kpiError">0<span>RPM</span></div><div class="sub" id="kpiErrorPct">0 % of setpoint</div></div>
+ <div class="card c3"><div class="lbl">PWM Output</div><div class="big" id="kpiPwm">0<span>%</span></div><div class="bar"><i id="pwmBar"></i></div></div>
 
  <div class="card c8">
-  <div class="head"><b>Respons kecepatan</b>
-   <div class="leg"><span><i style="background:var(--sp)"></i>Setpoint</span><span><i style="background:var(--rpm)"></i>RPM aktual</span></div>
-   <div class="row"><button id="bPause" onclick="paused=!paused;this.textContent=paused?'Lanjut':'Jeda'">Jeda</button><button onclick="hist=[];data=[]">Bersihkan</button><button onclick="csv()">Unduh CSV</button></div>
+  <div class="head"><b>Speed Response</b>
+   <div class="leg"><span><i style="background:var(--sp)"></i>Setpoint</span><span><i style="background:var(--rpm)"></i>Actual RPM</span></div>
+   <div class="row"><button id="pauseBtn" onclick="isPaused=!isPaused;this.textContent=isPaused?'Resume':'Pause'">Pause</button><button onclick="historyLog=[];chartSamples=[]">Clear</button><button onclick="exportCsv()">Export CSV</button></div>
   </div>
-  <canvas id="cv"></canvas>
+  <canvas id="responseChart"></canvas>
  </div>
 
  <div class="card c4">
-  <div class="head"><b>Setpoint</b><span class="sub" id="slVal">0 RPM</span></div>
-  <input type="range" id="sl" min="0" max="150" step="1" value="0" oninput="slVal.textContent=this.value+' RPM'" onchange="setSp(this.value)">
+  <div class="head"><b>Setpoint</b><span class="sub" id="sliderValue">0 RPM</span></div>
+  <input type="range" id="setpointSlider" min="0" max="150" step="1" value="0" oninput="sliderValue.textContent=this.value+' RPM'" onchange="setSetpoint(this.value)">
   <div class="presets">
-   <button onclick="setSp(0)">Stop</button><button onclick="setSp(40)">40</button><button onclick="setSp(60)">60</button><button onclick="setSp(80)">80</button><button onclick="setSp(100)">100</button>
+   <button onclick="setSetpoint(0)">Stop</button><button onclick="setSetpoint(40)">40</button><button onclick="setSetpoint(60)">60</button><button onclick="setSetpoint(80)">80</button><button onclick="setSetpoint(100)">100</button>
   </div>
-  <div class="head" style="margin-top:6px"><b>Arah putar</b><button id="bDir" onclick="cmd('DIR')">Arah: Maju</button></div>
-  <div class="head" style="margin-top:16px"><b>Parameter PID</b></div>
+  <div class="head" style="margin-top:6px"><b>Rotation Direction</b><button id="directionBtn" onclick="sendCommand('DIR')">Direction: Forward</button></div>
+  <div class="head" style="margin-top:16px"><b>PID Parameters</b></div>
   <div class="grid3">
-   <div><label>Kp</label><input type="number" id="KP" step="0.1"></div>
-   <div><label>Ki</label><input type="number" id="KI" step="0.1"></div>
-   <div><label>Kd</label><input type="number" id="KD" step="0.01"></div>
+   <div><label>Kp</label><input type="number" id="inputKp" step="0.1"></div>
+   <div><label>Ki</label><input type="number" id="inputKi" step="0.1"></div>
+   <div><label>Kd</label><input type="number" id="inputKd" step="0.01"></div>
   </div>
-  <div class="row"><button class="pri" onclick="kirim()">Terapkan</button><button onclick="cmd('SAVE')">Simpan ke flash</button></div>
-  <div class="head" style="margin-top:16px"><b>Variasi demo</b><span class="sub">pilih satu, Kp/Ki/Kd langsung berubah</span></div>
-  <div class="presets" id="vars">
-   <button onclick="setVar(1)">1: P</button><button onclick="setVar(2)">2: PI</button><button onclick="setVar(3)">3: Besar</button><button onclick="setVar(4)">4: PID+D</button>
+  <div class="row"><button class="pri" onclick="applyPidGains()">Apply</button><button onclick="sendCommand('SAVE')">Save to Flash</button></div>
+  <div class="head" style="margin-top:16px"><b>PID Profiles</b><span class="sub">Instant Kp/Ki/Kd preset selection</span></div>
+  <div class="presets" id="profileButtons">
+   <button onclick="selectProfile(1)">1: P-Only</button><button onclick="selectProfile(2)">2: PI-Tuned</button><button onclick="selectProfile(3)">3: PI-HighGain</button><button onclick="selectProfile(4)">4: PID-Damped</button>
   </div>
  </div>
 
  <div class="card c4">
-  <div class="head"><b>Respons step terakhir</b><span class="sub" id="stState">belum ada</span></div>
+  <div class="head"><b>Step Response Metrics</b><span class="sub" id="stepState">Idle</span></div>
   <div class="kv">
-   <div>Perubahan setpoint</div><div id="sStep">-</div>
-   <div>Waktu naik (ke 90%)</div><div id="sRise">-</div>
-   <div>Overshoot</div><div id="sOs">-</div>
-   <div>Waktu penyesuaian (&plusmn;5%)</div><div id="sSet">-</div>
-   <div>Galat keadaan tunak</div><div id="sSs">-</div>
+   <div>Setpoint step</div><div id="stepRange">-</div>
+   <div>Rise time (90%)</div><div id="stepRiseTime">-</div>
+   <div>Overshoot</div><div id="stepOvershoot">-</div>
+   <div>Settling time (&plusmn;5%)</div><div id="stepSettlingTime">-</div>
+   <div>Steady-state error</div><div id="stepSteadyError">-</div>
   </div>
  </div>
 
  <div class="card c4">
-  <div class="head"><b>FreeRTOS</b><button onclick="cmd('STATS')">Statistik lengkap</button></div>
+  <div class="head"><b>FreeRTOS Telemetry</b><button onclick="sendCommand('STATS')">Full Stats</button></div>
   <div class="kv">
-   <div>Periode loop PID</div><div id="rPer">-</div>
-   <div>Jitter maksimum</div><div id="rJit">-</div>
-   <div>Mode WiFi</div><div id="rNet">-</div>
-   <div>Uptime</div><div id="rUp">-</div>
+   <div>PID loop period</div><div id="rtosPeriod">-</div>
+   <div>Max jitter</div><div id="rtosJitter">-</div>
+   <div>WiFi mode</div><div id="rtosWifiMode">-</div>
+   <div>Uptime</div><div id="rtosUptime">-</div>
   </div>
  </div>
 
  <div class="card c4">
-  <div class="head"><b>Log perintah</b><a href="/wifi">Pengaturan WiFi</a></div>
-  <pre id="log"></pre>
+  <div class="head"><b>Command Log</b><a href="/wifi">WiFi Settings</a></div>
+  <pre id="cmdLog"></pre>
  </div>
 </main>
 <script>
-var ws,data=[],hist=[],paused=false,init=false,WIN=30000,lastSp=null,step=null,syncUntil=0;
-function $(i){return document.getElementById(i)}
-function log(t){var l=$('log');l.textContent+=t+'\n';l.scrollTop=1e9}
-function connect(){
- ws=new WebSocket('ws://'+location.hostname+':81/');
- ws.onopen=function(){$('dot').className='dot on';$('conn').textContent='terhubung'};
- ws.onclose=function(){$('dot').className='dot';$('conn').textContent='terputus';setTimeout(connect,1000)};
- ws.onmessage=function(e){if(e.data.charAt(0)=='{')upd(JSON.parse(e.data));else log(e.data)};
+var socket,chartSamples=[],historyLog=[],isPaused=false,isInitialized=false;
+var CHART_WINDOW_MS=30000,lastSetpoint=null,stepTracker=null,syncInputsUntilMs=0;
+function getEl(id){return document.getElementById(id)}
+function appendLog(text){var el=getEl('cmdLog');el.textContent+=text+'\n';el.scrollTop=1e9}
+function connectWebSocket(){
+ socket=new WebSocket('ws://'+location.hostname+':81/');
+ socket.onopen=function(){getEl('connDot').className='dot on';getEl('connText').textContent='Connected'};
+ socket.onclose=function(){getEl('connDot').className='dot';getEl('connText').textContent='Disconnected';setTimeout(connectWebSocket,1000)};
+ socket.onmessage=function(evt){if(evt.data.charAt(0)=='{')updateDashboard(JSON.parse(evt.data));else appendLog(evt.data)};
 }
-function cmd(c){if(ws&&ws.readyState==1){ws.send(c);log('> '+c)}}
-function setSp(v){$('sl').value=v;$('slVal').textContent=v+' RPM';cmd('SET SP '+v)}
-function setVar(n){syncUntil=Date.now()+800;cmd('VAR '+n)}
-function kirim(){['KP','KI','KD'].forEach(function(k){var v=$(k).value;if(v!=='')cmd('SET '+k+' '+v)})}
-function fmtT(ms){return ms==null?'-':(ms/1000).toFixed(2)+' s'}
-function upd(d){
- var err=d.sp-d.rpm,pct=d.pwm/10.23;
- $('kRpm').innerHTML=d.rpm.toFixed(1)+'<span>RPM</span>';
- $('kSp').innerHTML=d.sp.toFixed(0)+'<span>RPM</span>';
- $('kErr').innerHTML=err.toFixed(1)+'<span>RPM</span>';
- $('kErrP').textContent=(d.sp>0?(Math.abs(err)/d.sp*100).toFixed(1):'0')+' % dari setpoint';
- $('kPwm').innerHTML=pct.toFixed(0)+'<span>%</span>';$('pwmBar').style.width=pct+'%';
- $('rPer').textContent=(d.per/1000).toFixed(2)+' ms';$('rJit').textContent=d.jit+' µs';
- $('rNet').textContent=d.net;$('rUp').textContent=Math.floor(d.t/60000)+' m '+Math.floor(d.t/1000%60)+' s';
- if(!init||Date.now()<syncUntil){init=true;$('KP').value=d.kp;$('KI').value=d.ki;$('KD').value=d.kd}
- var vb=$('vars').children;for(var i=0;i<vb.length;i++)vb[i].className=(d.v==i+1)?'pri':'';
- $('bDir').textContent='Arah: '+(d.d?'Mundur':'Maju')+(d.d!=d.q?' (berpindah...)':'');
- if(document.activeElement!==$('sl')&&+$('sl').value!==d.sp){$('sl').value=d.sp;$('slVal').textContent=d.sp.toFixed(0)+' RPM'}
- stepTrack(d);
- hist.push(d);if(hist.length>3000)hist.shift();
- if(!paused){data.push(d);while(data.length&&d.t-data[0].t>WIN)data.shift();draw()}
+function sendCommand(cmd){if(socket&&socket.readyState==1){socket.send(cmd);appendLog('> '+cmd)}}
+function setSetpoint(val){getEl('setpointSlider').value=val;getEl('sliderValue').textContent=val+' RPM';sendCommand('SET SP '+val)}
+function selectProfile(num){syncInputsUntilMs=Date.now()+800;sendCommand('VAR '+num)}
+function applyPidGains(){
+ [['KP','inputKp'],['KI','inputKi'],['KD','inputKd']].forEach(function(pair){
+  var val=getEl(pair[1]).value;if(val!=='')sendCommand('SET '+pair[0]+' '+val);
+ });
 }
-function stepTrack(d){
- if(lastSp!==null&&d.sp!==lastSp&&d.sp>0){step={t0:d.t,sp:d.sp,y0:d.rpm,peak:d.rpm,rise:null,lastOut:d.t,done:false,ss:[]};
-  $('sStep').textContent=lastSp.toFixed(0)+' → '+d.sp.toFixed(0)+' RPM';$('stState').textContent='mengukur...';
-  ['sRise','sOs','sSet','sSs'].forEach(function(i){$(i).textContent='-'})}
- lastSp=d.sp;
- if(!step||step.done)return;
- var s=step,dir=s.sp>=s.y0?1:-1,y=d.rpm,span=Math.abs(s.sp-s.y0)||1,band=Math.max(0.05*s.sp,1);
- if(dir*(y-s.peak)>0)s.peak=y;
- if(s.rise==null&&dir*(y-(s.y0+0.9*(s.sp-s.y0)))>=0){s.rise=d.t-s.t0;$('sRise').textContent=fmtT(s.rise)}
- if(Math.abs(s.sp-y)>band){s.lastOut=d.t;s.ss=[]}else s.ss.push(Math.abs(s.sp-y));
- var os=Math.max(0,dir*(s.peak-s.sp))/span*100;$('sOs').textContent=os.toFixed(1)+' %';
- if(d.t-s.lastOut>=2000&&s.ss.length>5){
-  s.done=true;$('sSet').textContent=fmtT(s.lastOut-s.t0);
-  var m=s.ss.reduce(function(a,b){return a+b},0)/s.ss.length;
-  $('sSs').textContent=m.toFixed(2)+' RPM ('+(m/s.sp*100).toFixed(1)+' %)';$('stState').textContent='selesai';
- }else if(d.t-s.t0>20000){s.done=true;$('stState').textContent='tidak stabil dalam 20 s'}
+function formatDurationMs(ms){return ms==null?'-':(ms/1000).toFixed(2)+' s'}
+function updateDashboard(sample){
+ var err=sample.sp-sample.rpm,pwmPct=sample.pwm/10.23;
+ getEl('kpiRpm').innerHTML=sample.rpm.toFixed(1)+'<span>RPM</span>';
+ getEl('kpiSetpoint').innerHTML=sample.sp.toFixed(0)+'<span>RPM</span>';
+ getEl('kpiError').innerHTML=err.toFixed(1)+'<span>RPM</span>';
+ getEl('kpiErrorPct').textContent=(sample.sp>0?(Math.abs(err)/sample.sp*100).toFixed(1):'0')+' % of setpoint';
+ getEl('kpiPwm').innerHTML=pwmPct.toFixed(0)+'<span>%</span>';getEl('pwmBar').style.width=pwmPct+'%';
+ getEl('rtosPeriod').textContent=(sample.per/1000).toFixed(2)+' ms';getEl('rtosJitter').textContent=sample.jit+' µs';
+ getEl('rtosWifiMode').textContent=sample.net;
+ getEl('rtosUptime').textContent=Math.floor(sample.t/60000)+' m '+Math.floor(sample.t/1000%60)+' s';
+ if(!isInitialized||Date.now()<syncInputsUntilMs){
+  isInitialized=true;getEl('inputKp').value=sample.kp;getEl('inputKi').value=sample.ki;getEl('inputKd').value=sample.kd;
+ }
+ var buttons=getEl('profileButtons').children;
+ for(var i=0;i<buttons.length;i++)buttons[i].className=(sample.v==i+1)?'pri':'';
+ getEl('directionBtn').textContent='Direction: '+(sample.d?'Reverse':'Forward')+(sample.d!=sample.q?' (switching...)':'');
+ if(document.activeElement!==getEl('setpointSlider')&&+getEl('setpointSlider').value!==sample.sp){
+  getEl('setpointSlider').value=sample.sp;getEl('sliderValue').textContent=sample.sp.toFixed(0)+' RPM';
+ }
+ trackStepResponse(sample);
+ historyLog.push(sample);if(historyLog.length>3000)historyLog.shift();
+ if(!isPaused){
+  chartSamples.push(sample);
+  while(chartSamples.length&&sample.t-chartSamples[0].t>CHART_WINDOW_MS)chartSamples.shift();
+  renderChart();
+ }
 }
-function draw(){
- var c=$('cv'),r=window.devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;
- if(c.width!==W*r||c.height!==H*r){c.width=W*r;c.height=H*r}
- var g=c.getContext('2d');g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,W,H);
- var cs=getComputedStyle(document.body),cl=cs.getPropertyValue('--line'),cm=cs.getPropertyValue('--mu'),
-     csp=cs.getPropertyValue('--sp'),crp=cs.getPropertyValue('--rpm');
- var L=42,R=10,T=10,B=24,pw=W-L-R,ph=H-T-B,m=20;
- data.forEach(function(p){m=Math.max(m,p.sp,p.rpm)});m=Math.ceil(m*1.15/10)*10;
- var tEnd=data.length?data[data.length-1].t:0,tStart=tEnd-WIN;
- function X(t){return L+(t-tStart)/WIN*pw}function Y(v){return T+ph-v/m*ph}
- g.font='12px system-ui,sans-serif';g.lineWidth=1;g.fillStyle=cm;g.strokeStyle=cl;
- for(var i=0;i<=5;i++){var v=m*i/5,y=Y(v);g.beginPath();g.moveTo(L,y);g.lineTo(W-R,y);g.stroke();g.textAlign='right';g.fillText(v.toFixed(0),L-6,y+4)}
- g.textAlign='center';for(var s=0;s<=30;s+=5){g.fillText(s==30?'0 s':'-'+(30-s)+' s',X(tStart+s*1000),H-6)}
- if(data.length<2)return;
- g.beginPath();data.forEach(function(p,i){var x=X(p.t),y=Y(p.rpm);i?g.lineTo(x,y):g.moveTo(x,y)});
- g.lineTo(X(tEnd),Y(0));g.lineTo(X(data[0].t),Y(0));g.closePath();g.globalAlpha=.12;g.fillStyle=crp;g.fill();g.globalAlpha=1;
- g.setLineDash([6,4]);g.lineWidth=2;g.strokeStyle=csp;g.beginPath();
- data.forEach(function(p,i){var x=X(p.t),y=Y(p.sp);i?g.lineTo(x,y):g.moveTo(x,y)});g.stroke();g.setLineDash([]);
- g.lineWidth=2.5;g.strokeStyle=crp;g.beginPath();
- data.forEach(function(p,i){var x=X(p.t),y=Y(p.rpm);i?g.lineTo(x,y):g.moveTo(x,y)});g.stroke();
+function trackStepResponse(sample){
+ if(lastSetpoint!==null&&sample.sp!==lastSetpoint&&sample.sp>0){
+  stepTracker={t0:sample.t,sp:sample.sp,y0:sample.rpm,peak:sample.rpm,riseMs:null,lastOutsideMs:sample.t,done:false,steadyErrors:[]};
+  getEl('stepRange').textContent=lastSetpoint.toFixed(0)+' → '+sample.sp.toFixed(0)+' RPM';
+  getEl('stepState').textContent='Measuring...';
+  ['stepRiseTime','stepOvershoot','stepSettlingTime','stepSteadyError'].forEach(function(id){getEl(id).textContent='-'});
+ }
+ lastSetpoint=sample.sp;
+ if(!stepTracker||stepTracker.done)return;
+ var st=stepTracker,sign=st.sp>=st.y0?1:-1,rpm=sample.rpm,span=Math.abs(st.sp-st.y0)||1,band=Math.max(0.05*st.sp,1);
+ if(sign*(rpm-st.peak)>0)st.peak=rpm;
+ if(st.riseMs==null&&sign*(rpm-(st.y0+0.9*(st.sp-st.y0)))>=0){st.riseMs=sample.t-st.t0;getEl('stepRiseTime').textContent=formatDurationMs(st.riseMs)}
+ if(Math.abs(st.sp-rpm)>band){st.lastOutsideMs=sample.t;st.steadyErrors=[]}else st.steadyErrors.push(Math.abs(st.sp-rpm));
+ var overshootPct=Math.max(0,sign*(st.peak-st.sp))/span*100;getEl('stepOvershoot').textContent=overshootPct.toFixed(1)+' %';
+ if(sample.t-st.lastOutsideMs>=2000&&st.steadyErrors.length>5){
+  st.done=true;getEl('stepSettlingTime').textContent=formatDurationMs(st.lastOutsideMs-st.t0);
+  var meanErr=st.steadyErrors.reduce(function(a,b){return a+b},0)/st.steadyErrors.length;
+  getEl('stepSteadyError').textContent=meanErr.toFixed(2)+' RPM ('+(meanErr/st.sp*100).toFixed(1)+' %)';
+  getEl('stepState').textContent='Settled';
+ }else if(sample.t-st.t0>20000){st.done=true;getEl('stepState').textContent='Unsettled (>20 s)'}
 }
-function csv(){
- var s='t_ms,setpoint_rpm,rpm,pwm,kp,ki,kd\n';hist.forEach(function(p){s+=[p.t,p.sp,p.rpm,p.pwm,p.kp,p.ki,p.kd].join(',')+'\n'});
- var a=document.createElement('a');a.href=URL.createObjectURL(new Blob([s],{type:'text/csv'}));a.download='data_motor_pid.csv';a.click();
+function renderChart(){
+ var canvas=getEl('responseChart'),dpr=window.devicePixelRatio||1,width=canvas.clientWidth,height=canvas.clientHeight;
+ if(canvas.width!==width*dpr||canvas.height!==height*dpr){canvas.width=width*dpr;canvas.height=height*dpr}
+ var ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,width,height);
+ var styles=getComputedStyle(document.body),lineColor=styles.getPropertyValue('--line'),mutedColor=styles.getPropertyValue('--mu'),
+     spColor=styles.getPropertyValue('--sp'),rpmColor=styles.getPropertyValue('--rpm');
+ var padL=42,padR=10,padT=10,padB=24,plotW=width-padL-padR,plotH=height-padT-padB,yMax=20;
+ chartSamples.forEach(function(p){yMax=Math.max(yMax,p.sp,p.rpm)});yMax=Math.ceil(yMax*1.15/10)*10;
+ var tEnd=chartSamples.length?chartSamples[chartSamples.length-1].t:0,tStart=tEnd-CHART_WINDOW_MS;
+ function mapX(t){return padL+(t-tStart)/CHART_WINDOW_MS*plotW}
+ function mapY(v){return padT+plotH-v/yMax*plotH}
+ ctx.font='12px system-ui,sans-serif';ctx.lineWidth=1;ctx.fillStyle=mutedColor;ctx.strokeStyle=lineColor;
+ for(var i=0;i<=5;i++){var v=yMax*i/5,y=mapY(v);ctx.beginPath();ctx.moveTo(padL,y);ctx.lineTo(width-padR,y);ctx.stroke();ctx.textAlign='right';ctx.fillText(v.toFixed(0),padL-6,y+4)}
+ ctx.textAlign='center';for(var sec=0;sec<=30;sec+=5){ctx.fillText(sec==30?'0 s':'-'+(30-sec)+' s',mapX(tStart+sec*1000),height-6)}
+ if(chartSamples.length<2)return;
+ ctx.beginPath();chartSamples.forEach(function(p,i){var x=mapX(p.t),y=mapY(p.rpm);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});
+ ctx.lineTo(mapX(tEnd),mapY(0));ctx.lineTo(mapX(chartSamples[0].t),mapY(0));ctx.closePath();ctx.globalAlpha=.12;ctx.fillStyle=rpmColor;ctx.fill();ctx.globalAlpha=1;
+ ctx.setLineDash([6,4]);ctx.lineWidth=2;ctx.strokeStyle=spColor;ctx.beginPath();
+ chartSamples.forEach(function(p,i){var x=mapX(p.t),y=mapY(p.sp);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();ctx.setLineDash([]);
+ ctx.lineWidth=2.5;ctx.strokeStyle=rpmColor;ctx.beginPath();
+ chartSamples.forEach(function(p,i){var x=mapX(p.t),y=mapY(p.rpm);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();
 }
-window.addEventListener('resize',draw);
-connect();
+function exportCsv(){
+ var csvText='t_ms,setpoint_rpm,rpm,pwm,kp,ki,kd\n';
+ historyLog.forEach(function(p){csvText+=[p.t,p.sp,p.rpm,p.pwm,p.kp,p.ki,p.kd].join(',')+'\n'});
+ var link=document.createElement('a');
+ link.href=URL.createObjectURL(new Blob([csvText],{type:'text/csv'}));
+ link.download='motor_pid_telemetry.csv';
+ link.click();
+}
+window.addEventListener('resize',renderChart);
+connectWebSocket();
 </script></body></html>
 )rawliteral";
 
 const char WIFI_HTML[] = R"rawliteral(
-<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WiFi</title><style>body{font-family:sans-serif;margin:16px;max-width:420px}input{width:100%;margin:4px 0 12px;padding:6px}</style>
-</head><body><h2>Pengaturan WiFi</h2>
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WiFi Settings</title><style>body{font-family:sans-serif;margin:16px;max-width:420px}input{width:100%;margin:4px 0 12px;padding:6px}</style>
+</head><body><h2>WiFi Configuration</h2>
 <form method="POST" action="/wifi">
 SSID<input name="ssid" maxlength="32" required>
-Password (kosongkan jika jaringan terbuka)<input name="pass" type="password" maxlength="64">
-<button type="submit">Simpan dan restart</button></form>
-<p><a href="/">Kembali ke dashboard</a></p></body></html>
+Password (leave blank for open network)<input name="pass" type="password" maxlength="64">
+<button type="submit">Save and Restart</button></form>
+<p><a href="/">Back to Dashboard</a></p></body></html>
 )rawliteral";
 
 void handleWifiConfigPost() {
@@ -1135,7 +1164,7 @@ void handleWifiConfigPost() {
   if (ssidInput.length() == 0 || ssidInput.length() > 32 ||
       passwordInput.length() > 64 || (passwordInput.length() > 0 && passwordInput.length() < 8)) {
     httpServer.send(400, "text/html",
-                    "<p>SSID 1..32 karakter, password kosong atau 8..64 karakter.</p><a href='/wifi'>Kembali</a>");
+                    "<p>SSID must be 1..32 characters; password must be empty or 8..64 characters.</p><a href='/wifi'>Back</a>");
     return;
   }
 
@@ -1148,7 +1177,7 @@ void handleWifiConfigPost() {
 
   saveConfigToFlash();
   httpServer.send(200, "text/html",
-                  "<p>Tersimpan. ESP32 restart dan mencoba terhubung ke jaringan tersebut.</p>");
+                  "<p>Credentials saved. Restarting ESP32 and connecting to the configured network...</p>");
   scheduledRestartAtMs = millis() + 1500;
 }
 
@@ -1167,7 +1196,7 @@ void webServerTask(void*) {
   bool         isConnected = false;
 
   if (config.wifiSsid[0]) {
-    Serial.printf("Menghubungkan ke WiFi \"%s\"...\n", config.wifiSsid);
+    Serial.printf("Connecting to WiFi \"%s\"...\n", config.wifiSsid);
     WiFi.mode(WIFI_STA);
     WiFi.begin(config.wifiSsid, config.wifiPassword);
     uint32_t connectStartMs = millis();
@@ -1181,14 +1210,14 @@ void webServerTask(void*) {
     isAccessPointMode = false;
     WiFi.setAutoReconnect(true);
     MDNS.begin("motorpid");
-    Serial.printf("WiFi terhubung. Buka http://%s atau http://motorpid.local\n",
+    Serial.printf("WiFi connected. Dashboard: http://%s or http://motorpid.local\n",
                   WiFi.localIP().toString().c_str());
   } else {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_AP);
     WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD);
     isAccessPointMode = true;
-    Serial.printf("Mode Access Point. SSID: %s, password: %s, buka http://%s\n",
+    Serial.printf("Access Point active. SSID: %s, Password: %s, URL: http://%s\n",
                   WIFI_AP_SSID, WIFI_AP_PASSWORD, WiFi.softAPIP().toString().c_str());
   }
 
@@ -1221,7 +1250,7 @@ void webServerTask(void*) {
                configSnapshot.kp, configSnapshot.ki, configSnapshot.kd,
                (unsigned long)pidLastPeriodUs, (unsigned long)pidMaxJitterUs,
                isAccessPointMode ? "AP" : "STA",
-               (unsigned)activeVariantIndex,
+               (unsigned)activeProfileIndex,
                (unsigned)isDirectionReverse,
                (unsigned)requestedDirectionReverse);
       webSocketServer.broadcastTXT(jsonPayload);
@@ -1232,7 +1261,7 @@ void webServerTask(void*) {
 
 // ===================== Setup & Loop =====================
 void setup() {
-  // Matikan display dan motor sedini mungkin
+  // Disable display and motor outputs immediately on startup
   for (int i = 0; i < 8; i++) {
     pinMode(SEGMENT_PINS[i], OUTPUT);
     digitalWrite(SEGMENT_PINS[i], SEGMENT_OFF);
@@ -1244,25 +1273,25 @@ void setup() {
 
   pinMode(PIN_MOTOR_IN1, OUTPUT);
   pinMode(PIN_MOTOR_IN2, OUTPUT);
-  digitalWrite(PIN_MOTOR_IN1, HIGH);   // Arah maju; tukar jika motor berputar terbalik
+  digitalWrite(PIN_MOTOR_IN1, HIGH);   // Forward direction; swap IN1/IN2 if inverted
   digitalWrite(PIN_MOTOR_IN2, LOW);
   initMotorPwm();
   writeMotorPwm(0);
 
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== Motor PID ESP32 + FreeRTOS ===");
+  Serial.println("\n=== ESP32 Motor PID Controller + FreeRTOS ===");
 
   configMutex = xSemaphoreCreateMutex();
 
-  // Tombol: GPIO34/35/36/39 tidak punya pull-up internal (wajib pull-up 10k eksternal),
-  // GPIO di bawah 34 memakai pull-up internal
+  // Buttons: GPIO34/35/36/39 lack internal pull-ups (external 10 kOhm pull-up required);
+  // GPIOs below 34 use internal pull-ups.
   for (int i = 0; i < BUTTON_COUNT; i++) {
     pinMode(BUTTON_PINS[i], BUTTON_PINS[i] < 34 ? INPUT_PULLUP : INPUT);
     attachInterrupt(BUTTON_PINS[i], buttonIsr, CHANGE);
   }
 
-  // Encoder
+  // Quadrature encoder
   pinMode(PIN_ENCODER_A, INPUT_PULLUP);
   pinMode(PIN_ENCODER_B, INPUT_PULLUP);
   encoderPrevState = (digitalRead(PIN_ENCODER_A) << 1) | digitalRead(PIN_ENCODER_B);
@@ -1271,12 +1300,12 @@ void setup() {
 
   loadConfigFromFlash();
 
-  // Tahan MODE saat menyalakan/reset untuk menghapus WiFi dan masuk mode AP
+  // Hold MODE during boot/reset to clear saved WiFi credentials and start AP mode
   if (digitalRead(PIN_BUTTON_MODE) == LOW) {
     systemConfig.wifiSsid[0]     = 0;
     systemConfig.wifiPassword[0] = 0;
     saveConfigToFlash();
-    Serial.println("Tombol MODE ditahan saat boot: kredensial WiFi dihapus.");
+    Serial.println("MODE held at boot: WiFi credentials cleared.");
   }
 
   xTaskCreatePinnedToCore(pidControlTask,        "PID",  4096, NULL, 5, &pidTaskHandle,     1);
@@ -1286,9 +1315,9 @@ void setup() {
   xTaskCreatePinnedToCore(configPersistenceTask, "CFG",  4096, NULL, 1, &configTaskHandle,  1);
   xTaskCreatePinnedToCore(webServerTask,         "WEB",  8192, NULL, 1, &webTaskHandle,     0);
 
-  Serial.println("Ketik HELP untuk daftar perintah.");
+  Serial.println("Send HELP for a list of commands.");
 }
 
 void loop() {
-  vTaskDelete(NULL);   // Semua pekerjaan dilakukan di task FreeRTOS
+  vTaskDelete(NULL);   // All work is handled by FreeRTOS tasks
 }

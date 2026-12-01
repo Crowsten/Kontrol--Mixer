@@ -1,6 +1,6 @@
-# Kontrol--Mixer (ESP32 DC Motor PID Speed Controller)
+# Kontrol-Mixer — ESP32 DC Motor PID Speed Controller
 
-Closed-loop DC motor speed control system built on **ESP32** and **FreeRTOS**, featuring a 50 Hz PID controller, 4x quadrature Hall encoder feedback, safe direction reversal, 4-digit 7-segment display with physical buttons, UART CLI, persistent NVS storage, and a real-time WiFi WebSocket dashboard with step-response analysis.
+Closed-loop DC motor speed control system built on **ESP32** and **FreeRTOS**, featuring a 50 Hz PID controller, 4x quadrature Hall encoder feedback, safe direction reversal, 4-digit 7-segment display with physical buttons, UART CLI, persistent NVS storage, and a real-time WiFi WebSocket telemetry dashboard with step-response analysis.
 
 ---
 
@@ -17,11 +17,11 @@ Closed-loop DC motor speed control system built on **ESP32** and **FreeRTOS**, f
   - Automatically cuts PWM to `0` and waits for the motor to stop (`DIR_CHANGE_MIN_STOP_MS = 400 ms`, up to `DIR_CHANGE_MAX_STOP_MS = 3000 ms` or `RPM < 3`) before toggling L298N `IN1`/`IN2`. Direction always resets to Forward on reboot.
 - **On-Device Interface (7-Segment + Push Buttons)**
   - Direct GPIO multiplexed 4-digit 7-segment display (configurable via `DISPLAY_COMMON_ANODE` and `DISPLAY_USE_TRANSISTOR`).
-  - Edit `SP`, `KP`, `KI`, and `KD` directly on hardware, or cycle built-in PID demo presets (`PID_VARIANTS`).
+  - Edit `SP`, `KP`, `KI`, and `KD` directly on hardware, or cycle built-in PID tuning profiles (`PID_PROFILES`).
 - **Real-Time WiFi Web Dashboard & WebSockets**
   - Embedded web UI (`http://<ip>` or `http://motorpid.local`) streaming telemetry at 5 Hz over WebSocket port `81`.
-  - Live 30-second RPM vs. Setpoint chart, dark/light theme toggle, quick setpoint presets, PID tuning inputs, demo variant buttons, automatic step-response analyzer (rise time to 90%, overshoot %, ±5% settling time, steady-state error), FreeRTOS stats, and CSV export.
-  - Automatic Access Point fallback (`WIFI_AP_SSID = "MotorPID-Setup"` / `WIFI_AP_PASSWORD = "motorpid123"`) with a `/wifi` setup page.
+  - Live 30-second RPM vs. Setpoint chart, dark/light theme toggle, quick setpoint presets, PID gain controls, PID profile buttons, automatic step-response metrics (rise time to 90%, overshoot %, ±5% settling time, steady-state error), FreeRTOS telemetry, and CSV export (`motor_pid_telemetry.csv`).
+  - Automatic Access Point fallback (`WIFI_AP_SSID = "MotorPID-Setup"` / `WIFI_AP_PASSWORD = "motorpid123"`) with a `/wifi` configuration page.
 - **Persistent Configuration (NVS)**
   - Saves `SystemConfig` (PID gains, setpoint, `maxPwmDuty`, `encoderCpr`, and WiFi credentials) to ESP32 flash (`Preferences`) with CRC-32 validation (`calculateCrc32`) and a 2-second debounced auto-save (`CONFIG_SAVE_DELAY_MS = 2000`).
 - **Multi-Core FreeRTOS Architecture**
@@ -47,8 +47,8 @@ Both `motor_pid_esp32.ino` and `src/platformio/src/main.cpp` share the same stan
 
 ### Code Naming Conventions
 
-- **Macros & compile-time constants:** `UPPER_SNAKE_CASE` (e.g., `PIN_MOTOR_ENA`, `PID_LOOP_PERIOD_MS`, `SEGMENT_PINS`, `PID_VARIANTS`)
-- **Types (`struct` / `enum`):** `PascalCase` (e.g., `SystemConfig`, `MotorStatus`, `PidVariant`, `ButtonState`, `UiMode`)
+- **Macros & compile-time constants:** `UPPER_SNAKE_CASE` (e.g., `PIN_MOTOR_ENA`, `PID_LOOP_PERIOD_MS`, `SEGMENT_PINS`, `PID_PROFILES`)
+- **Types (`struct` / `enum`):** `PascalCase` (e.g., `SystemConfig`, `MotorStatus`, `PidProfile`, `ButtonState`, `UiMode`)
 - **Variables, struct fields & functions:** `camelCase` with descriptive verb-noun function names and `is*` prefixes for boolean flags (e.g., `systemConfig`, `isConfigDirty`, `pidControlTask`, `saveConfigToFlash`)
 
 ---
@@ -97,7 +97,7 @@ To change display polarity or use digit-driver transistors, edit these macros ne
 
 ```cpp
 #define DISPLAY_COMMON_ANODE    0   // 0 = common cathode, 1 = common anode
-#define DISPLAY_USE_TRANSISTOR  0   // 0 = direct GPIO, 1 = via transistor
+#define DISPLAY_USE_TRANSISTOR  0   // 0 = direct GPIO, 1 = transistor driver
 ```
 
 ---
@@ -150,7 +150,7 @@ A standalone PlatformIO project is provided in `src/platformio/`.
 
 - **RUN Mode (`UI_MODE_RUN`, default):**
   - Display shows current motor speed in **RPM**.
-  - **UP / DOWN**: Cycle through PID demo variants `1..4` (briefly displays `A  1` .. `A  4`).
+  - **UP / DOWN**: Cycle through PID tuning profiles `1..4` (briefly displays `A  1` .. `A  4`).
   - **DIR** (if `ENABLE_DIR_BUTTON` is `1`): Reverses rotation direction safely (briefly displays `d  F` for Forward or `d  r` for Reverse).
   - **Short-press MODE**: Enter **EDIT Mode** (`UI_MODE_EDIT`).
 - **EDIT Mode (`UI_MODE_EDIT`):**
@@ -185,24 +185,24 @@ All commands work identically over UART (`115200` baud, press Enter) and via Web
 | `PASS <password>` | Set WiFi password (`8..64` chars, or empty for open networks) |
 | `WIFICLEAR` | Clear WiFi credentials, save, and restart into AP mode |
 | `RESTART` | Save pending changes and reboot ESP32 |
-| `DIR [FWD\|REV]` | Toggle motor direction, or set explicitly (`FWD`/`F`/`MAJU`, `REV`/`R`/`MUNDUR`) |
-| `VAR [1..4]` | List PID demo variants (no arg) or apply variant `1..4` (does not auto-save or alter `SP`) |
+| `DIR [FWD\|REV]` | Toggle motor direction, or set explicitly (`FWD`/`F`, `REV`/`R`) |
+| `VAR [1..4]` | List PID profiles (no arg) or apply profile `1..4` (does not auto-save or alter `SP`) |
 | `OPEN <0..1023>\|OFF` | Bypass PID with a fixed open-loop PWM duty cycle, or `OPEN OFF` to resume PID |
 | `ENC` | Read cumulative quadrature encoder tick count (`encoderTotalTicks`) |
 | `ENCZERO` | Reset cumulative encoder tick count to `0` |
-| `BTNMON` | Toggle raw button state logging on Serial (every `300 ms`) |
+| `BTNMON` | Toggle raw button state logging on Serial (`GPIO34`/`35`/`36`/`39`, every `300 ms`) |
 | `STATS` | Print PID loop period, max jitter (µs), FreeRTOS stack high-water marks, free heap, uptime, and WiFi IP |
 
-### 4. Built-in PID Demo Variants
+### 4. Built-in PID Profiles
 
-Editable in the `PID_VARIANTS` table in the source code:
+Editable in the `PID_PROFILES` table in the source code:
 
-| Variant | Name | `Kp` | `Ki` | `Kd` | Expected Behavior |
+| Profile | Name | `Kp` | `Ki` | `Kd` | Expected Behavior |
 | :---: | :--- | :---: | :---: | :---: | :--- |
-| `1` | `P saja` | `4.0` | `0.0` | `0.00` | Visible steady-state error |
-| `2` | `PI` | `4.0` | `15.0` | `0.00` | Eliminates steady-state error |
-| `3` | `Gain besar` | `20.0` | `60.0` | `0.00` | Overshoot / oscillation |
-| `4` | `PID + D` | `20.0` | `60.0` | `0.05` | Derivative term damps oscillation |
+| `1` | `P-Only` | `4.0` | `0.0` | `0.00` | Visible steady-state error |
+| `2` | `PI-Tuned` | `4.0` | `15.0` | `0.00` | Eliminates steady-state error |
+| `3` | `PI-HighGain` | `20.0` | `60.0` | `0.00` | Underdamped overshoot / oscillation |
+| `4` | `PID-Damped` | `20.0` | `60.0` | `0.05` | Derivative term damps oscillation |
 
 ### 5. Encoder CPR Calibration
 
