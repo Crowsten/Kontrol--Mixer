@@ -1,212 +1,213 @@
-# Kontrol-Mixer — ESP32 DC Motor PID Speed Controller
+# Kontrol-Mixer — Pengendali Kecepatan Motor DC PID Berbasis ESP32
 
-Closed-loop DC motor speed control system built on **ESP32** and **FreeRTOS**, featuring a 50 Hz PID controller, 4x quadrature Hall encoder feedback, safe direction reversal, 4-digit 7-segment display with physical buttons, UART CLI, persistent NVS storage, and a real-time WiFi WebSocket telemetry dashboard with step-response analysis.
-
----
-
-## Features
-
-- **Real-Time PID Control (50 Hz / 20 ms)**
-  - Low-pass filtered RPM measurement (`RPM_FILTER_ALPHA = 0.3`).
-  - Derivative-on-measurement (`D = -Kd * d(RPM)/dt`) to avoid derivative kick on setpoint changes.
-  - Conditional-integration anti-windup clamped to `[0, maxPwmDuty]` (10-bit PWM at 5 kHz, `0..1023`).
-- **4x Quadrature Encoder Decoding**
-  - Fast `IRAM_ATTR` interrupt handler (`encoderIsr`) reading `GPIO_IN_REG` directly with a 16-state lookup table (`QUADRATURE_DECODE_TABLE`).
-- **Safe Direction Reversal**
-  - Triggerable via the Web Dashboard, `DIR` CLI command, or an optional physical button (`PIN_BUTTON_DIR` on `GPIO36`).
-  - Automatically cuts PWM to `0` and waits for the motor to stop (`DIR_CHANGE_MIN_STOP_MS = 400 ms`, up to `DIR_CHANGE_MAX_STOP_MS = 3000 ms` or `RPM < 3`) before toggling L298N `IN1`/`IN2`. Direction always resets to Forward on reboot.
-- **On-Device Interface (7-Segment + Push Buttons)**
-  - Direct GPIO multiplexed 4-digit 7-segment display (configurable via `DISPLAY_COMMON_ANODE` and `DISPLAY_USE_TRANSISTOR`).
-  - Edit `SP`, `KP`, `KI`, and `KD` directly on hardware, or cycle built-in PID tuning profiles (`PID_PROFILES`).
-- **Real-Time WiFi Web Dashboard & WebSockets**
-  - Embedded web UI (`http://<ip>` or `http://motorpid.local`) streaming telemetry at 5 Hz over WebSocket port `81`.
-  - Live 30-second RPM vs. Setpoint chart, dark/light theme toggle, quick setpoint presets, PID gain controls, PID profile buttons, automatic step-response metrics (rise time to 90%, overshoot %, ±5% settling time, steady-state error), FreeRTOS telemetry, and CSV export (`motor_pid_telemetry.csv`).
-  - Automatic Access Point fallback (`WIFI_AP_SSID = "MotorPID-Setup"` / `WIFI_AP_PASSWORD = "motorpid123"`) with a `/wifi` configuration page.
-- **Persistent Configuration (NVS)**
-  - Saves `SystemConfig` (PID gains, setpoint, `maxPwmDuty`, `encoderCpr`, and WiFi credentials) to ESP32 flash (`Preferences`) with CRC-32 validation (`calculateCrc32`) and a 2-second debounced auto-save (`CONFIG_SAVE_DELAY_MS = 2000`).
-- **Multi-Core FreeRTOS Architecture**
-  - Time-critical control, button handling, display multiplexing, UART CLI, and NVS persistence pinned to **Core 1**; WiFi, HTTP server, and WebSockets isolated on **Core 0**.
+Sistem kendali kecepatan motor DC *closed-loop* yang dibangun di atas **ESP32** dan **FreeRTOS**, dilengkapi dengan pengendali PID 50 Hz, umpan balik encoder Hall kuadratur 4x, pembalikan arah putaran yang aman, layar 7-segmen 4-digit dengan tombol fisik, antarmuka baris perintah (CLI) UART, penyimpanan persisten NVS, serta dasbor telemetri WiFi WebSocket waktu nyata dengan analisis respons undak (*step-response*).
 
 ---
 
-## Project Structure
+## Fitur
+
+- **Kendali PID Waktu Nyata (50 Hz / 20 ms)**
+  - Pengukuran RPM terfilter *low-pass* (`RPM_FILTER_ALPHA = 0.3`).
+  - *Derivative-on-measurement* (`D = -Kd * d(RPM)/dt`) untuk menghindari lonjakan derivatif (*derivative kick*) saat terjadi perubahan *setpoint*.
+  - *Anti-windup* integrasi bersyarat yang dibatasi pada rentang `[0, maxPwmDuty]` (PWM 10-bit pada frekuensi 5 kHz, `0..1023`).
+- **Dekoding Encoder Kuadratur 4x**
+  - *Interrupt handler* cepat beratribut `IRAM_ATTR` (`encoderIsr`) yang membaca `GPIO_IN_REG` secara langsung menggunakan tabel pencarian 16-status (`QUADRATURE_DECODE_TABLE`).
+- **Pembalikan Arah Putaran yang Aman**
+  - Dapat dipicu melalui Dasbor Web, perintah CLI `DIR`, atau tombol fisik opsional (`PIN_BUTTON_DIR` pada `GPIO36`).
+  - Otomatis memutus PWM ke `0` dan menunggu motor berhenti (`DIR_CHANGE_MIN_STOP_MS = 400 ms`, hingga `DIR_CHANGE_MAX_STOP_MS = 3000 ms` atau `RPM < 3`) sebelum mengubah logika `IN1`/`IN2` pada L298N. Arah putaran selalu diatur ulang ke Maju (*Forward*) saat perangkat melakukan *reboot*.
+- **Antarmuka Pada Perangkat (7-Segmen + Tombol Tekan)**
+  - Layar 7-segmen 4-digit yang di-*multiplex* langsung melalui GPIO (dapat dikonfigurasi melalui `DISPLAY_COMMON_ANODE` dan `DISPLAY_USE_TRANSISTOR`).
+  - Ubah nilai `SP`, `KP`, `KI`, dan `KD` langsung pada perangkat keras, atau pilih profil *tuning* PID bawaan (`PID_PROFILES`).
+- **Dasbor Web WiFi & WebSocket Waktu Nyata**
+  - Antarmuka web tertanam (`http://<ip>` atau `http://motorpid.local`) yang mengalirkan data telemetri pada frekuensi 5 Hz melalui port WebSocket `81`.
+  - Grafik langsung RPM vs. *Setpoint* berdurasi 30 detik, pengalih tema gelap/terang, prasetel *setpoint* cepat, pengaturan parameter gain PID, tombol profil PID, metrik analisis respons undak otomatis (*rise time* ke 90%, persentase *overshoot*, *settling time* ±5%, serta galat keadaan tunak / *steady-state error*), telemetri FreeRTOS, dan ekspor data ke CSV (`motor_pid_telemetry.csv`).
+  - Mode *Access Point* cadangan otomatis (`WIFI_AP_SSID = "MotorPID-Setup"` / `WIFI_AP_PASSWORD = "motorpid123"`) yang dilengkapi halaman konfigurasi `/wifi`.
+- **Konfigurasi Persisten (NVS)**
+  - Menyimpan `SystemConfig` (gain PID, *setpoint*, `maxPwmDuty`, `encoderCpr`, dan kredensial WiFi) ke memori flash ESP32 (`Preferences`) dengan validasi CRC-32 (`calculateCrc32`) serta penyimpanan otomatis tertunda (*debounced*) selama 2 detik (`CONFIG_SAVE_DELAY_MS = 2000`).
+- **Arsitektur Multi-Core FreeRTOS**
+  - Tugas kendali yang kritis terhadap waktu, pembacaan tombol, *multiplexing* layar, CLI UART, dan penyimpanan NVS disematkan (*pinned*) ke **Core 1**; sedangkan koneksi WiFi, server HTTP, dan WebSocket diisolasi pada **Core 0**.
+
+---
+
+## Struktur Proyek
 
 ```text
 Kontrol--Mixer/
 ├── README.md
-├── motor_pid_esp32.ino            # Arduino IDE sketch
+├── motor_pid_esp32.ino            # Sketsa Arduino IDE
 └── src/
-    └── platformio/                # Standalone PlatformIO project
+    └── platformio/                # Proyek PlatformIO mandiri
         ├── .gitignore
-        ├── platformio.ini         # ESP32 board, monitor & library config
+        ├── platformio.ini         # Konfigurasi board, monitor & pustaka ESP32
         └── src/
-            └── main.cpp           # PlatformIO C++ entry point
+            └── main.cpp           # Titik masuk utama C++ PlatformIO
 ```
 
-Both `motor_pid_esp32.ino` and `src/platformio/src/main.cpp` share the same standardized C++ codebase and support both Arduino-ESP32 v2.x and v3.x LEDC PWM APIs.
+Baik `motor_pid_esp32.ino` maupun `src/platformio/src/main.cpp` berbagi basis kode C++ terstandarisasi yang sama serta mendukung API PWM LEDC Arduino-ESP32 versi v2.x maupun v3.x.
 
+---
 
-## Hardware & Wiring
+## Perangkat Keras & Pengkabelan
 
-### Bill of Materials
+### Daftar Komponen (Bill of Materials)
 
 - **MCU**: ESP32 DevKit V1 (30-pin)
-- **Motor Driver**: L298N (remove the `ENA` jumper to enable PWM speed control)
-- **Motor**: JGA25-370 12V DC gearmotor with Hall-effect quadrature encoder
-- **Display**: 4-digit 12-pin 7-segment LED display (default: Common Cathode, direct GPIO without transistors)
-- **Buttons**: 3 push buttons (`MODE`, `UP`, `DOWN`) + 1 optional direction button (`DIR`) with **external 10 kΩ pull-up resistors to 3.3V**
+- **Driver Motor**: L298N (lepaskan jumper `ENA` untuk mengaktifkan kendali kecepatan PWM)
+- **Motor**: Gearmotor DC 12V JGA25-370 dengan encoder kuadratur efek Hall
+- **Layar**: Layar LED 7-segmen 4-digit 12-pin (bawaan: *Common Cathode*, koneksi GPIO langsung tanpa transistor)
+- **Tombol**: 3 tombol tekan (`MODE`, `UP`, `DOWN`) + 1 tombol arah opsional (`DIR`) dengan **resistor *pull-up* eksternal 10 kΩ ke 3.3V**
 
-> **Important Note on Pull-Up Resistors:** `GPIO34`, `GPIO35`, `GPIO36 (VP)`, and `GPIO39 (VN)` on ESP32 are input-only pins and **do not have internal pull-up resistors**. Connect an external 10 kΩ pull-up resistor to `3V3` on each button pin (buttons are active-LOW to `GND`).
+> **Catatan Penting Mengenai Resistor Pull-Up:** Pin `GPIO34`, `GPIO35`, `GPIO36 (VP)`, dan `GPIO39 (VN)` pada ESP32 merupakan pin khusus input (*input-only*) dan **tidak memiliki resistor *pull-up* internal**. Hubungkan resistor *pull-up* eksternal 10 kΩ ke `3V3` pada setiap pin tombol (tombol bekerja secara *active-LOW* ke `GND`).
 
-### Pinout
+### Konfigurasi Pin (Pinout)
 
-#### Motor Driver (L298N) & Encoder
+#### Driver Motor (L298N) & Encoder
 
-| Macro | ESP32 GPIO | Notes |
+| Makro | GPIO ESP32 | Keterangan |
 | :--- | :---: | :--- |
-| `PIN_MOTOR_ENA` | `2` | L298N `ENA` PWM (5 kHz, 10-bit); remove `ENA` jumper |
-| `PIN_MOTOR_IN1` | `26` | L298N `IN1` |
-| `PIN_MOTOR_IN2` | `27` | L298N `IN2` |
-| `PIN_ENCODER_A` | `18` | Hall encoder channel A (`INPUT_PULLUP`, yellow wire) |
-| `PIN_ENCODER_B` | `19` | Hall encoder channel B (`INPUT_PULLUP`, green wire) |
+| `PIN_MOTOR_ENA` | `2` | PWM `ENA` L298N (5 kHz, 10-bit); lepaskan jumper `ENA` |
+| `PIN_MOTOR_IN1` | `26` | `IN1` L298N |
+| `PIN_MOTOR_IN2` | `27` | `IN2` L298N |
+| `PIN_ENCODER_A` | `18` | Kanal A encoder Hall (`INPUT_PULLUP`, kabel kuning) |
+| `PIN_ENCODER_B` | `19` | Kanal B encoder Hall (`INPUT_PULLUP`, kabel hijau) |
 
-#### Push Buttons (Active-LOW)
+#### Tombol Tekan (Active-LOW)
 
-| Macro | ESP32 GPIO | Notes |
+| Makro | GPIO ESP32 | Keterangan |
 | :--- | :---: | :--- |
-| `PIN_BUTTON_MODE` | `34` | External 10 kΩ pull-up to `3V3` |
-| `PIN_BUTTON_UP` | `35` | External 10 kΩ pull-up to `3V3` |
-| `PIN_BUTTON_DOWN` | `39` (`VN`) | External 10 kΩ pull-up to `3V3` |
-| `PIN_BUTTON_DIR` | `36` (`VP`) | Optional (`#define ENABLE_DIR_BUTTON 1`); external 10 kΩ pull-up to `3V3` |
+| `PIN_BUTTON_MODE` | `34` | *Pull-up* eksternal 10 kΩ ke `3V3` |
+| `PIN_BUTTON_UP` | `35` | *Pull-up* eksternal 10 kΩ ke `3V3` |
+| `PIN_BUTTON_DOWN` | `39` (`VN`) | *Pull-up* eksternal 10 kΩ ke `3V3` |
+| `PIN_BUTTON_DIR` | `36` (`VP`) | Opsional (`#define ENABLE_DIR_BUTTON 1`); *pull-up* eksternal 10 kΩ ke `3V3` |
 
-#### 4-Digit 7-Segment Display
+#### Layar 7-Segmen 4-Digit
 
-| Constant | Segment / Digit | ESP32 GPIO |
+| Konstanta | Segmen / Digit | GPIO ESP32 |
 | :--- | :--- | :---: |
 | `SEGMENT_PINS[8]` | `A, B, C, D, E, F, G, DP` | `22, 5, 14, 4, 15, 21, 32, 13` |
 | `DIGIT_PINS[4]` | `DIG1, DIG2, DIG3, DIG4` | `23, 17, 16, 33` |
 
-To change display polarity or use digit-driver transistors, edit these macros near the top of the firmware:
+Untuk mengubah polaritas layar atau menggunakan transistor penggerak (*driver*) digit, sesuaikan makro berikut di bagian atas kode sumber firmware:
 
 ```cpp
 #define DISPLAY_COMMON_ANODE    0   // 0 = common cathode, 1 = common anode
-#define DISPLAY_USE_TRANSISTOR  0   // 0 = direct GPIO, 1 = transistor driver
+#define DISPLAY_USE_TRANSISTOR  0   // 0 = GPIO langsung, 1 = driver transistor
 ```
 
 ---
 
-## Getting Started
+## Memulai
 
-### Option 1: PlatformIO (Recommended)
+### Opsi 1: PlatformIO (Direkomendasikan)
 
-A standalone PlatformIO project is provided in `src/platformio/`.
+Proyek PlatformIO mandiri tersedia di dalam direktori `src/platformio/`.
 
-1. **Using VS Code + PlatformIO IDE:**
-   - Open the `src/platformio` folder in VS Code.
-   - Dependencies (`links2004/WebSockets`) are installed automatically via `platformio.ini`.
-   - Click **Build**, **Upload**, and **Serial Monitor** (115200 baud).
+1. **Menggunakan VS Code + PlatformIO IDE:**
+   - Buka folder `src/platformio` di VS Code.
+   - Pustaka dependensi (`links2004/WebSockets`) akan diunduh dan dipasang secara otomatis melalui `platformio.ini`.
+   - Klik **Build**, **Upload**, lalu buka **Serial Monitor** (115200 baud).
 
-2. **Using PlatformIO CLI:**
+2. **Menggunakan PlatformIO CLI:**
    ```bash
    cd src/platformio
    pio run -t upload
    pio device monitor
    ```
 
-> If your board requires the explicit DOIT DevKit V1 definition, switch `board = esp32dev` to `board = esp32doit-devkit-v1` in `src/platformio/platformio.ini`.
+> Jika board Anda memerlukan definisi DOIT DevKit V1 secara eksplisit, ubah `board = esp32dev` menjadi `board = esp32doit-devkit-v1` pada berkas `src/platformio/platformio.ini`.
 
-### Option 2: Arduino IDE
+### Opsi 2: Arduino IDE
 
-1. Open `motor_pid_esp32.ino` in Arduino IDE.
-2. Install the **ESP32** board package via Boards Manager and select **ESP32 Dev Module** (or **DOIT ESP32 DEVKIT V1**).
-3. Install **`WebSockets`** by **Markus Sattler** (`WebSocketsServer.h`) from the Library Manager.
-4. Upload to the ESP32 and open the Serial Monitor at **115200 baud** (with newline / carriage return enabled).
+1. Buka berkas `motor_pid_esp32.ino` di Arduino IDE.
+2. Pasang paket board **ESP32** melalui *Boards Manager*, lalu pilih **ESP32 Dev Module** (atau **DOIT ESP32 DEVKIT V1**).
+3. Pasang pustaka **`WebSockets`** karya **Markus Sattler** (`WebSocketsServer.h`) melalui *Library Manager*.
+4. Unggah (*upload*) kode ke ESP32 dan buka *Serial Monitor* pada kecepatan **115200 baud** (dengan akhiran baris *newline* / *carriage return* aktif).
 
 ---
 
-## FreeRTOS Task Architecture
+## Arsitektur Tugas FreeRTOS
 
-| Task Name | Function | Task Handle | Core | Priority | Stack (bytes) | Responsibility |
+| Nama Tugas | Fungsi | Handle Tugas | Core | Prioritas | Stack (byte) | Tanggung Jawab |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
-| `PID` | `pidControlTask` | `pidTaskHandle` | 1 | 5 | 4096 | 20 ms deterministic PID loop, RPM filtering, safe direction switching |
-| `BTN` | `buttonInputTask` | `buttonTaskHandle` | 1 | 4 | 3072 | Interrupt-woken button debouncing (30 ms), short/long press & auto-repeat |
-| `DISP` | `displayMultiplexTask` | `displayTaskHandle` | 1 | 3 | 3072 | 2 ms 7-segment digit multiplexing (100 ms display content refresh) |
-| `UART` | `uartCliTask` | `uartTaskHandle` | 1 | 2 | 4096 | 115200 baud CLI command parser & raw button monitor (`BTNMON`) |
-| `CFG` | `configPersistenceTask` | `configTaskHandle` | 1 | 1 | 4096 | Debounced NVS flash writes (`CONFIG_SAVE_DELAY_MS = 2000`) & scheduled reboot |
-| `WEB` | `webServerTask` | `webTaskHandle` | 0 | 1 | 8192 | WiFi STA/AP setup, mDNS, HTTP server (port 80), WebSocket telemetry (port 81) |
+| `PID` | `pidControlTask` | `pidTaskHandle` | 1 | 5 | 4096 | Loop PID deterministik 20 ms, pemfilteran RPM, pergantian arah putaran yang aman |
+| `BTN` | `buttonInputTask` | `buttonTaskHandle` | 1 | 4 | 3072 | *Debouncing* tombol berbasis interupsi (30 ms), deteksi tekan singkat/lama & *auto-repeat* |
+| `DISP` | `displayMultiplexTask` | `displayTaskHandle` | 1 | 3 | 3072 | *Multiplexing* digit 7-segmen setiap 2 ms (pembaruan konten layar setiap 100 ms) |
+| `UART` | `uartCliTask` | `uartTaskHandle` | 1 | 2 | 4096 | Pengurai perintah CLI 115200 baud & pemantau status mentah tombol (`BTNMON`) |
+| `CFG` | `configPersistenceTask` | `configTaskHandle` | 1 | 1 | 4096 | Penulisan flash NVS tertunda (`CONFIG_SAVE_DELAY_MS = 2000`) & penjadwalan *reboot* |
+| `WEB` | `webServerTask` | `webTaskHandle` | 0 | 1 | 8192 | Pengaturan WiFi STA/AP, mDNS, server HTTP (port 80), telemetri WebSocket (port 81) |
 
 ---
 
-## Usage
+## Cara Penggunaan
 
-### 1. Physical Buttons & 7-Segment Display
+### 1. Tombol Fisik & Layar 7-Segmen
 
-- **RUN Mode (`UI_MODE_RUN`, default):**
-  - Display shows current motor speed in **RPM**.
-  - **UP / DOWN**: Cycle through PID tuning profiles `1..4` (briefly displays `A  1` .. `A  4`).
-  - **DIR** (if `ENABLE_DIR_BUTTON` is `1`): Reverses rotation direction safely (briefly displays `d  F` for Forward or `d  r` for Reverse).
-  - **Short-press MODE**: Enter **EDIT Mode** (`UI_MODE_EDIT`).
-- **EDIT Mode (`UI_MODE_EDIT`):**
-  - **Short-press MODE**: Cycle parameter `SP` → `P` (`KP`) → `I` (`KI`) → `d` (`KD`).
-  - **UP / DOWN**: Increment/decrement selected parameter (`PARAM_STEPS`: `SP: 1`, `KP: 0.1`, `KI: 0.5`, `KD: 0.01`). Hold for `> 500 ms` (`BUTTON_REPEAT_DELAY_MS`) to auto-repeat every `80 ms` (`BUTTON_REPEAT_INTERVAL_MS`).
-  - **Long-press MODE (≥ 1.5 s, `BUTTON_LONG_PRESS_MS`)**: Exit EDIT Mode and save immediately to NVS flash.
-  - Automatically returns to RUN Mode after `15 s` (`UI_EDIT_TIMEOUT_MS`) of inactivity.
-- **WiFi Factory Reset on Boot:**
-  - Hold **MODE** while powering on or pressing Reset to clear saved WiFi credentials and boot into Access Point mode.
+- **Mode RUN (`UI_MODE_RUN`, bawaan):**
+  - Layar menampilkan kecepatan motor saat ini dalam satuan **RPM**.
+  - **UP / DOWN**: Beralih antar profil *tuning* PID `1..4` (menampilkan sekilas kode `A  1` .. `A  4`).
+  - **DIR** (jika `ENABLE_DIR_BUTTON` bernilai `1`): Membalik arah putaran motor secara aman (menampilkan sekilas kode `d  F` untuk *Forward* atau `d  r` untuk *Reverse*).
+  - **Tekan singkat MODE**: Masuk ke **Mode EDIT** (`UI_MODE_EDIT`).
+- **Mode EDIT (`UI_MODE_EDIT`):**
+  - **Tekan singkat MODE**: Beralih parameter `SP` → `P` (`KP`) → `I` (`KI`) → `d` (`KD`).
+  - **UP / DOWN**: Menambah/mengurangi nilai parameter yang dipilih (`PARAM_STEPS`: `SP: 1`, `KP: 0.1`, `KI: 0.5`, `KD: 0.01`). Tahan selama lebih dari `500 ms` (`BUTTON_REPEAT_DELAY_MS`) untuk pengulangan otomatis (*auto-repeat*) setiap `80 ms` (`BUTTON_REPEAT_INTERVAL_MS`).
+  - **Tekan lama MODE (≥ 1,5 detik, `BUTTON_LONG_PRESS_MS`)**: Keluar dari Mode EDIT dan langsung menyimpan konfigurasi ke memori flash NVS.
+  - Otomatis kembali ke Mode RUN apabila tidak ada aktivitas selama `15 detik` (`UI_EDIT_TIMEOUT_MS`).
+- **Reset Pabrik WiFi saat Booting:**
+  - Tahan tombol **MODE** sambil menyalakan daya atau menekan tombol Reset untuk menghapus kredensial WiFi tersimpan dan masuk ke mode *Access Point*.
 
-### 2. WiFi & Web Dashboard
+### 2. WiFi & Dasbor Web
 
-1. On first boot (or if the saved WiFi network cannot be reached within `15 s`), the ESP32 starts an Access Point:
+1. Pada saat pertama kali dinyalakan (atau jika jaringan WiFi tersimpan tidak dapat dijangkau dalam `15 detik`), ESP32 akan mengaktifkan mode *Access Point*:
    - **SSID:** `MotorPID-Setup`
-   - **Password:** `motorpid123`
-   - **Dashboard URL:** `http://192.168.4.1`
-2. Open `http://192.168.4.1/wifi` (or use UART `SSID` / `PASS` commands) to connect the ESP32 to your local WiFi network.
-3. Once connected in Station (STA) mode, open the assigned IP printed on Serial or browse to `http://motorpid.local`.
+   - **Kata Sandi:** `motorpid123`
+   - **URL Dasbor:** `http://192.168.4.1`
+2. Buka alamat `http://192.168.4.1/wifi` (atau gunakan perintah UART `SSID` / `PASS`) untuk menghubungkan ESP32 ke jaringan WiFi lokal Anda.
+3. Setelah terhubung dalam mode *Station* (STA), buka alamat IP yang tercetak pada Serial Monitor atau akses melalui `http://motorpid.local`.
 
-### 3. UART & WebSocket CLI Commands
+### 3. Perintah CLI UART & WebSocket
 
-All commands work identically over UART (`115200` baud, press Enter) and via WebSocket text messages (`processCommand`).
+Seluruh perintah bekerja secara identik baik melalui UART (`115200` baud, press Enter) maupun melalui pesan teks WebSocket (`processCommand`).
 
-| Command | Description |
+| Perintah | Deskripsi |
 | :--- | :--- |
-| `HELP` | List all available commands |
-| `GET` | Print current `SP`, `KP`, `KI`, `KD`, `MAXPWM`, `CPR`, `SSID`, `RPM`, and `PWM` |
-| `SET <PARAM> <value>` | Set a parameter: `SP` (`0..300`), `KP` (`0..100`), `KI` (`0..500`), `KD` (`0..10`), `MAXPWM` (`0..1023`), `CPR` (`1..60000`) |
-| `SAVE` | Immediately save current configuration to NVS flash |
-| `DEFAULT` | Reset PID/motor parameters to defaults (`SP=0`, `KP=4`, `KI=15`, `KD=0`, `MAXPWM=1023`, `CPR=1980`) while keeping WiFi credentials |
-| `SSID <name>` | Set WiFi SSID (`1..32` chars); follow with `SAVE` and `RESTART` |
-| `PASS <password>` | Set WiFi password (`8..64` chars, or empty for open networks) |
-| `WIFICLEAR` | Clear WiFi credentials, save, and restart into AP mode |
-| `RESTART` | Save pending changes and reboot ESP32 |
-| `DIR [FWD\|REV]` | Toggle motor direction, or set explicitly (`FWD`/`F`, `REV`/`R`) |
-| `VAR [1..4]` | List PID profiles (no arg) or apply profile `1..4` (does not auto-save or alter `SP`) |
-| `OPEN <0..1023>\|OFF` | Bypass PID with a fixed open-loop PWM duty cycle, or `OPEN OFF` to resume PID |
-| `ENC` | Read cumulative quadrature encoder tick count (`encoderTotalTicks`) |
-| `ENCZERO` | Reset cumulative encoder tick count to `0` |
-| `BTNMON` | Toggle raw button state logging on Serial (`GPIO34`/`35`/`36`/`39`, every `300 ms`) |
-| `STATS` | Print PID loop period, max jitter (µs), FreeRTOS stack high-water marks, free heap, uptime, and WiFi IP |
+| `HELP` | Menampilkan daftar seluruh perintah yang tersedia |
+| `GET` | Mencetak nilai `SP`, `KP`, `KI`, `KD`, `MAXPWM`, `CPR`, `SSID`, `RPM`, dan `PWM` saat ini |
+| `SET <PARAM> <value>` | Mengatur nilai parameter: `SP` (`0..300`), `KP` (`0..100`), `KI` (`0..500`), `KD` (`0..10`), `MAXPWM` (`0..1023`), `CPR` (`1..60000`) |
+| `SAVE` | Segera menyimpan konfigurasi saat ini ke memori flash NVS |
+| `DEFAULT` | Mengembalikan parameter PID/motor ke pengaturan awal (`SP=0`, `KP=4`, `KI=15`, `KD=0`, `MAXPWM=1023`, `CPR=1980`) tanpa menghapus kredensial WiFi |
+| `SSID <name>` | Mengatur nama SSID WiFi (`1..32` karakter); lanjutkan dengan perintah `SAVE` dan `RESTART` |
+| `PASS <password>` | Mengatur kata sandi WiFi (`8..64` karakter, atau kosongkan untuk jaringan terbuka) |
+| `WIFICLEAR` | Menghapus kredensial WiFi, menyimpan perubahan, dan memulai ulang ke mode AP |
+| `RESTART` | Menyimpan perubahan yang tertunda dan melakukan *reboot* pada ESP32 |
+| `DIR [FWD\|REV]` | Mengubah arah putaran motor secara bergantian, atau menetapkannya secara eksplisit (`FWD`/`F`, `REV`/`R`) |
+| `VAR [1..4]` | Menampilkan daftar profil PID (tanpa argumen) atau menerapkan profil `1..4` (tidak menyimpan otomatis maupun mengubah `SP`) |
+| `OPEN <0..1023>\|OFF` | Mengabaikan kendali PID dan menjalankan motor dengan *duty cycle* PWM tetap (*open-loop*), atau `OPEN OFF` untuk kembali ke mode PID |
+| `ENC` | Membaca jumlah total hitungan pulsa encoder kuadratur (`encoderTotalTicks`) |
+| `ENCZERO` | Mengatur ulang jumlah total hitungan pulsa encoder menjadi `0` |
+| `BTNMON` | Mengaktifkan/menonaktifkan pencatatan kondisi mentah tombol pada Serial (`GPIO34`/`35`/`36`/`39`, setiap `300 ms`) |
+| `STATS` | Mencetak periode loop PID, *jitter* maksimum (µs), batas atas penggunaan *stack* FreeRTOS, sisa *heap*, waktu aktif (*uptime*), dan alamat IP WiFi |
 
-### 4. Built-in PID Profiles
+### 4. Profil PID Bawaan
 
-Editable in the `PID_PROFILES` table in the source code:
+Dapat disesuaikan pada tabel `PID_PROFILES` di dalam kode sumber:
 
-| Profile | Name | `Kp` | `Ki` | `Kd` | Expected Behavior |
+| Profil | Nama | `Kp` | `Ki` | `Kd` | Karakteristik Respons |
 | :---: | :--- | :---: | :---: | :---: | :--- |
-| `1` | `P-Only` | `4.0` | `0.0` | `0.00` | Visible steady-state error |
-| `2` | `PI-Tuned` | `4.0` | `15.0` | `0.00` | Eliminates steady-state error |
-| `3` | `PI-HighGain` | `20.0` | `60.0` | `0.00` | Underdamped overshoot / oscillation |
-| `4` | `PID-Damped` | `20.0` | `60.0` | `0.05` | Derivative term damps oscillation |
+| `1` | `P-Only` | `4.0` | `0.0` | `0.00` | Terdapat galat keadaan tunak (*steady-state error*) yang terlihat jelas |
+| `2` | `PI-Tuned` | `4.0` | `15.0` | `0.00` | Menghilangkan galat keadaan tunak |
+| `3` | `PI-HighGain` | `20.0` | `60.0` | `0.00` | Respons kurang teredam (*underdamped*) dengan *overshoot* / osilasi |
+| `4` | `PID-Damped` | `20.0` | `60.0` | `0.05` | Suku derivatif meredam osilasi secara efektif |
 
-### 5. Encoder CPR Calibration
+### 5. Kalibrasi CPR Encoder
 
-The default `encoderCpr` is `1980` (`11 PPR × 4 quadrature × ~45 gear ratio`). To calibrate for your specific gearmotor:
+Nilai bawaan `encoderCpr` adalah `1980` (`11 PPR × 4 kuadratur × rasio gir ~45`). Untuk melakukan kalibrasi sesuai dengan spesifikasi *gearmotor* Anda:
 
-1. Ensure the motor is stopped (`SET SP 0`).
+1. Pastikan motor dalam keadaan berhenti (`SET SP 0`).
 2. Send `ENCZERO`.
-3. Manually rotate the **output shaft** exactly **1 full revolution** (360°).
-4. Send `ENC` and note the absolute tick count.
-5. Save the calibrated value:
+3. Putar **poros keluaran (*output shaft*)** secara manual tepat **1 putaran penuh** (360°).
+4. Send `ENC` dan catat nilai absolut jumlah pulsa (*tick*) yang terbaca.
+5. Simpan hasil kalibrasi tersebut:
    ```text
-   SET CPR <measured_ticks>
+   SET CPR <jumlah_tick_terukur>
    SAVE
    ```
