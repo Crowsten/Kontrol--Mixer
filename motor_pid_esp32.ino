@@ -4,9 +4,9 @@
 
   Hardware:
     ESP32 DevKit V1 (30 pin), L298N, motor JGA25-370 12V dengan encoder Hall,
-    display 7-segment 4 digit 12 pin (multiplexing langsung ke GPIO), 3 tombol.
+    display 7-segment 4 digit 12 pin (multiplexing langsung ke GPIO), 3 tombol (+1 opsional arah).
 
-  Library tambahan (Library Manager):
+  Library tambahan (PlatformIO lib_deps / Arduino Library Manager):
     "WebSockets" oleh Markus Sattler (WebSocketsServer.h)
 
   Perintah UART (115200 baud, akhiri dengan Enter). Perintah yang sama bisa dikirim dari web.
@@ -15,7 +15,7 @@
     BTNMON, OPEN <0..1023>|OFF, VAR [1..4], DIR [FWD|REV]
 
   Putar arah: tombol "Arah" di web, perintah DIR (membalik) / DIR FWD / DIR REV, atau tombol fisik
-  di GPIO36 (VP) dengan pull-up 10k ke 3V3 (matikan lewat USE_DIR_BUTTON 0 kalau tidak dipasang).
+  di GPIO36 (VP) dengan pull-up 10k ke 3V3 (matikan lewat ENABLE_DIR_BUTTON 0 kalau tidak dipasang).
   Motor dimatikan dan ditunggu berhenti dulu sebelum arah dibalik. Arah tidak disimpan ke flash
   (setelah restart selalu maju).
 
@@ -23,7 +23,7 @@
     1. Web: tombol "Variasi demo" 1..4 di kartu Setpoint
     2. UART/web: perintah VAR 1 .. VAR 4 (VAR saja = daftar variasi)
     3. Tombol fisik: saat mode RUN (bukan mode edit), UP = variasi berikutnya, DOWN = sebelumnya
-  Nilai tiap variasi bisa diubah di tabel VARIANTS di bawah. Setpoint tidak ikut berubah.
+  Nilai tiap variasi bisa diubah di tabel PID_VARIANTS di bawah. Setpoint tidak ikut berubah.
 */
 
 #include <Arduino.h>
@@ -32,699 +32,898 @@
 #include <WebSocketsServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
-#include "esp_arduino_version.h"
+#if __has_include("esp_arduino_version.h")
+  #include "esp_arduino_version.h"
+#endif
 #include "soc/gpio_reg.h"
 
-// ===================== Pin =====================
-#define PIN_ENA       2   // L298N ENA (PWM), jumper ENA dilepas
-#define PIN_IN1       26   // L298N IN1
-#define PIN_IN2       27   // L298N IN2
-#define PIN_ENC_A     18   // encoder kuning
-#define PIN_ENC_B     19   // encoder hijau
-#define PIN_BTN_MODE  34   // + pull-up 10k ke 3V3
-#define PIN_BTN_UP    35   // + pull-up 10k ke 3V3
-#define PIN_BTN_DOWN  39   // (VN) + pull-up 10k ke 3V3
-#define USE_DIR_BUTTON 1   // 1 = ada tombol putar arah di GPIO36 (VP), 0 = tidak ada
-#define PIN_BTN_DIR   36   // (VP) tombol putar arah + pull-up 10k ke 3V3 (GPIO36 hanya input)
+// ===================== Definisi Pin =====================
+#define PIN_MOTOR_ENA      2    // L298N ENA (PWM), jumper ENA dilepas
+#define PIN_MOTOR_IN1      26   // L298N IN1
+#define PIN_MOTOR_IN2      27   // L298N IN2
+#define PIN_ENCODER_A      18   // Encoder kanal A (kuning)
+#define PIN_ENCODER_B      19   // Encoder kanal B (hijau)
+#define PIN_BUTTON_MODE    34   // Input-only, wajib pull-up 10k ke 3V3
+#define PIN_BUTTON_UP      35   // Input-only, wajib pull-up 10k ke 3V3
+#define PIN_BUTTON_DOWN    39   // (VN) Input-only, wajib pull-up 10k ke 3V3
+#define ENABLE_DIR_BUTTON  1    // 1 = tombol putar arah terpasang di GPIO36 (VP), 0 = tidak ada
+#define PIN_BUTTON_DIR     36   // (VP) Tombol putar arah, wajib pull-up 10k ke 3V3
 
-//                         A   B   C   D   E   F   G   DP
-static const uint8_t SEG_PINS[8] = {22, 5, 14, 4, 15, 21, 32, 13};
-//                         DIG1 DIG2 DIG3 DIG4
-static const uint8_t DIG_PINS[4] = {23, 17, 16, 33};
-#if USE_DIR_BUTTON
-  #define NUM_BTNS 4
-  static const uint8_t BTN_PINS[NUM_BTNS] = {PIN_BTN_MODE, PIN_BTN_UP, PIN_BTN_DOWN, PIN_BTN_DIR};
+//                               A   B   C   D   E   F   G   DP
+static const uint8_t SEGMENT_PINS[8] = {22, 5, 14, 4, 15, 21, 32, 13};
+//                               DIG1 DIG2 DIG3 DIG4
+static const uint8_t DIGIT_PINS[4]   = {23, 17, 16, 33};
+
+#if ENABLE_DIR_BUTTON
+  #define BUTTON_COUNT 4
+  static const uint8_t BUTTON_PINS[BUTTON_COUNT] = {
+    PIN_BUTTON_MODE, PIN_BUTTON_UP, PIN_BUTTON_DOWN, PIN_BUTTON_DIR
+  };
 #else
-  #define NUM_BTNS 3
-  static const uint8_t BTN_PINS[NUM_BTNS] = {PIN_BTN_MODE, PIN_BTN_UP, PIN_BTN_DOWN};
+  #define BUTTON_COUNT 3
+  static const uint8_t BUTTON_PINS[BUTTON_COUNT] = {
+    PIN_BUTTON_MODE, PIN_BUTTON_UP, PIN_BUTTON_DOWN
+  };
 #endif
 
 // Display: common cathode, pin digit langsung ke GPIO (tanpa transistor)
-#define COMMON_ANODE   0   // 0 = common cathode, 1 = common anode
-#define USE_TRANSISTOR 0   // 0 = pin digit langsung ke display, 1 = lewat transistor
+#define DISPLAY_COMMON_ANODE    0   // 0 = common cathode, 1 = common anode
+#define DISPLAY_USE_TRANSISTOR  0   // 0 = pin digit langsung ke display, 1 = lewat transistor
 
-#if COMMON_ANODE
-  #define SEG_ON  LOW
-  #define SEG_OFF HIGH
+#if DISPLAY_COMMON_ANODE
+  #define SEGMENT_ON  LOW
+  #define SEGMENT_OFF HIGH
 #else
-  #define SEG_ON  HIGH
-  #define SEG_OFF LOW
+  #define SEGMENT_ON  HIGH
+  #define SEGMENT_OFF LOW
 #endif
 
 // Tanpa transistor: common cathode -> digit aktif LOW, common anode -> digit aktif HIGH.
 // Dengan transistor (NPN untuk CC, PNP untuk CA): CC -> HIGH, CA -> LOW.
-#if (COMMON_ANODE && USE_TRANSISTOR) || (!COMMON_ANODE && !USE_TRANSISTOR)
-  #define DIG_ON  LOW
-  #define DIG_OFF HIGH
+#if (DISPLAY_COMMON_ANODE && DISPLAY_USE_TRANSISTOR) || (!DISPLAY_COMMON_ANODE && !DISPLAY_USE_TRANSISTOR)
+  #define DIGIT_ON  LOW
+  #define DIGIT_OFF HIGH
 #else
-  #define DIG_ON  HIGH
-  #define DIG_OFF LOW
+  #define DIGIT_ON  HIGH
+  #define DIGIT_OFF LOW
 #endif
 
-// ===================== Parameter sistem =====================
-#define PWM_FREQ        5000
-#define PWM_BITS        10
-#define PWM_MAX_HW      1023
-#define PID_PERIOD_MS   20
-#define DISP_PERIOD_MS  2
-#define RPM_ALPHA       0.3f      // filter low-pass RPM (0..1)
-#define SAVE_DELAY_MS   2000      // simpan ke flash 2 s setelah perubahan terakhir
-#define WIFI_TIMEOUT_MS 15000
-#define AP_SSID         "MotorPID-Setup"
-#define AP_PASS         "motorpid123"
-#define CFG_VERSION     1
-#define DIR_MIN_STOP_MS 400       // motor dimatikan minimal selama ini sebelum arah dibalik
-#define DIR_MAX_STOP_MS 3000      // batas tunggu kalau RPM tidak turun
+// ===================== Parameter Sistem =====================
+#define PWM_FREQUENCY_HZ           5000
+#define PWM_RESOLUTION_BITS        10
+#define PWM_MAX_DUTY               1023
+#define PID_LOOP_PERIOD_MS         20
+#define DISPLAY_REFRESH_PERIOD_MS  2
+#define RPM_FILTER_ALPHA           0.3f    // Koefisien filter low-pass RPM (0..1)
+#define CONFIG_SAVE_DELAY_MS       2000    // Simpan ke flash 2 s setelah perubahan terakhir
+#define WIFI_CONNECT_TIMEOUT_MS    15000
+#define WIFI_AP_SSID               "MotorPID-Setup"
+#define WIFI_AP_PASSWORD           "motorpid123"
+#define CONFIG_VERSION             1
+#define DIR_CHANGE_MIN_STOP_MS     400     // Motor dimatikan minimal selama ini sebelum arah dibalik
+#define DIR_CHANGE_MAX_STOP_MS     3000    // Batas tunggu jika RPM tidak turun
+#define BUTTON_DEBOUNCE_MS         30
+#define BUTTON_LONG_PRESS_MS       1500
+#define BUTTON_REPEAT_DELAY_MS     500
+#define BUTTON_REPEAT_INTERVAL_MS  80
+#define UI_EDIT_TIMEOUT_MS         15000
+#define UI_LABEL_DURATION_MS       800
 
-// ===================== Konfigurasi =====================
-struct Config {
+// ===================== Konfigurasi Persisten (NVS) =====================
+struct SystemConfig {
   uint16_t version;
-  float    sp;       // setpoint RPM poros output
-  float    kp, ki, kd;
-  uint16_t maxPwm;   // batas duty PWM (0..1023)
-  uint16_t cpr;      // hitungan encoder per putaran poros output (mode x4)
-  char     ssid[33];
-  char     pass[65];
-  uint32_t crc;
+  float    setpointRpm;       // Setpoint RPM poros output
+  float    kp;
+  float    ki;
+  float    kd;
+  uint16_t maxPwmDuty;        // Batas duty PWM (0..1023)
+  uint16_t encoderCpr;        // Hitungan encoder per putaran poros output (mode x4)
+  char     wifiSsid[33];
+  char     wifiPassword[65];
+  uint32_t crc32;
 };
 
-Config cfg;
-SemaphoreHandle_t cfgMutex;
-volatile bool     cfgDirty = false;
-volatile uint32_t cfgChangedAt = 0;
-volatile uint32_t restartAt = 0;
-Preferences prefs;
+SystemConfig      systemConfig;
+SemaphoreHandle_t configMutex;
+volatile bool     isConfigDirty        = false;
+volatile uint32_t configChangedAtMs    = 0;
+volatile uint32_t scheduledRestartAtMs = 0;
+Preferences       nvsPreferences;
 
-// ===================== Status bersama =====================
-struct Status { float rpm; float sp; int pwm; };
-Status status = {0, 0, 0};
-portMUX_TYPE statMux = portMUX_INITIALIZER_UNLOCKED;
-portMUX_TYPE encMux  = portMUX_INITIALIZER_UNLOCKED;
+// ===================== Status Bersama =====================
+struct MotorStatus {
+  float currentRpm;
+  float setpointRpm;
+  int   pwmDuty;
+};
 
-volatile int32_t encDelta = 0;
-volatile int32_t encTotal = 0;
-volatile uint8_t encPrev  = 0;
-volatile uint32_t maxJitterUs = 0;
-volatile uint32_t lastPeriodUs = 0;
+MotorStatus  motorStatus     = {0.0f, 0.0f, 0};
+portMUX_TYPE statusSpinlock  = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE encoderSpinlock = portMUX_INITIALIZER_UNLOCKED;
 
-TaskHandle_t hPID = NULL, hBtn = NULL, hDisp = NULL, hUART = NULL, hWeb = NULL, hCfg = NULL;
-volatile bool apMode = false;
-volatile bool btnMon = false;    // tampilkan status mentah tombol di Serial (perintah BTNMON)
-volatile int  openLoopDuty = -1;  // >= 0: PWM tetap tanpa PID (perintah OPEN), -1: PID aktif
+volatile int32_t  encoderDeltaTicks = 0;
+volatile int32_t  encoderTotalTicks = 0;
+volatile uint8_t  encoderPrevState  = 0;
+volatile uint32_t pidMaxJitterUs    = 0;
+volatile uint32_t pidLastPeriodUs   = 0;
 
-volatile bool     dirRev = false;        // arah yang sedang dipakai: false = maju, true = mundur
-volatile bool     dirReq = false;        // arah yang diminta (task PID yang membaliknya dengan aman)
-volatile uint32_t dirLabelUntil = 0;     // display menampilkan "d   F/r" sampai waktu ini
+TaskHandle_t pidTaskHandle     = NULL;
+TaskHandle_t buttonTaskHandle  = NULL;
+TaskHandle_t displayTaskHandle = NULL;
+TaskHandle_t uartTaskHandle    = NULL;
+TaskHandle_t webTaskHandle     = NULL;
+TaskHandle_t configTaskHandle  = NULL;
 
-WebServer server(80);
-WebSocketsServer ws(81);
+volatile bool isAccessPointMode      = false;
+volatile bool isButtonMonitorEnabled = false;   // Tampilkan status mentah tombol di Serial (BTNMON)
+volatile int  openLoopPwmDuty        = -1;      // >= 0: PWM tetap tanpa PID (OPEN), -1: PID aktif
 
-// ===================== UI (tombol + display) =====================
-enum { UI_RUN = 0, UI_EDIT = 1 };
-volatile uint8_t  uiMode = UI_RUN;
-volatile uint8_t  uiParam = 0;          // 0=SP 1=KP 2=KI 3=KD
-volatile uint32_t uiLabelUntil = 0;
-volatile uint32_t uiLastAct = 0;
-static const char* PARAM_KEYS[4] = {"SP", "KP", "KI", "KD"};
-static const float PARAM_STEP[4] = {1.0f, 0.1f, 0.5f, 0.01f};
+volatile bool     isDirectionReverse        = false;  // Arah aktif: false = maju, true = mundur
+volatile bool     requestedDirectionReverse = false;  // Arah yang diminta (dieksekusi aman oleh pidControlTask)
+volatile uint32_t dirLabelUntilMs           = 0;      // Display menampilkan "d   F/r" sampai waktu ini
 
-// ===================== Variasi demo PID =====================
-// Ubah angka di tabel ini sesuai hasil tuning motor kamu.
-#define NUM_VARIANTS 4
-struct Variant { const char* name; float kp, ki, kd; };
-static const Variant VARIANTS[NUM_VARIANTS] = {
-  {"P saja",      4.0f,  0.0f, 0.00f},   // galat keadaan tunak terlihat
-  {"PI",          4.0f, 15.0f, 0.00f},   // galat tunak hilang
-  {"Gain besar", 20.0f, 60.0f, 0.00f},   // overshoot / osilasi
+WebServer        httpServer(80);
+WebSocketsServer webSocketServer(81);
+
+// ===================== UI (Tombol + Display) =====================
+enum UiMode : uint8_t {
+  UI_MODE_RUN  = 0,
+  UI_MODE_EDIT = 1
+};
+
+volatile uint8_t  currentUiMode      = UI_MODE_RUN;
+volatile uint8_t  selectedParamIndex = 0;       // 0=SP, 1=KP, 2=KI, 3=KD
+volatile uint32_t paramLabelUntilMs  = 0;
+volatile uint32_t lastUiActivityMs   = 0;
+
+static const char* PARAM_KEYS[4]  = {"SP", "KP", "KI", "KD"};
+static const float PARAM_STEPS[4] = {1.0f, 0.1f, 0.5f, 0.01f};
+
+// ===================== Variasi Demo PID =====================
+// Ubah angka di tabel ini sesuai hasil tuning motor.
+#define PID_VARIANT_COUNT 4
+
+struct PidVariant {
+  const char* name;
+  float kp;
+  float ki;
+  float kd;
+};
+
+static const PidVariant PID_VARIANTS[PID_VARIANT_COUNT] = {
+  {"P saja",      4.0f,  0.0f, 0.00f},   // Galat keadaan tunak terlihat
+  {"PI",          4.0f, 15.0f, 0.00f},   // Galat tunak hilang
+  {"Gain besar", 20.0f, 60.0f, 0.00f},   // Overshoot / osilasi
   {"PID + D",    20.0f, 60.0f, 0.05f},   // D meredam osilasi
 };
-volatile uint8_t  curVariant = 0;       // 0 = tidak ada variasi aktif, 1..4 = variasi aktif
-volatile uint32_t varLabelUntil = 0;    // display menampilkan "A   n" sampai waktu ini
+
+volatile uint8_t  activeVariantIndex  = 0;      // 0 = tidak ada variasi aktif, 1..4 = variasi aktif
+volatile uint32_t variantLabelUntilMs = 0;      // Display menampilkan "A   n" sampai waktu ini
 
 // Font 7-segment: bit0..6 = A..G, bit7 = DP
-static const uint8_t DIGITS[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
-static const uint8_t LABELS[4][4] = {
+static const uint8_t SEVEN_SEG_DIGITS[10] = {
+  0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+};
+
+static const uint8_t SEVEN_SEG_PARAM_LABELS[4][4] = {
   {0x6D, 0x73, 0x00, 0x00},   // "SP"
   {0x73, 0x00, 0x00, 0x00},   // "P"
   {0x30, 0x00, 0x00, 0x00},   // "I"
   {0x5E, 0x00, 0x00, 0x00},   // "d"
 };
 
-// ===================== Utilitas =====================
-uint32_t crc32calc(const uint8_t* d, size_t n) {
-  uint32_t c = 0xFFFFFFFF;
-  for (size_t i = 0; i < n; i++) {
-    c ^= d[i];
-    for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320 & (uint32_t)(-(int32_t)(c & 1)));
-  }
-  return ~c;
-}
-
-void loadDefaults(Config& c, bool keepWifi) {
-  char ssid[33], pass[65];
-  if (keepWifi) { memcpy(ssid, c.ssid, sizeof ssid); memcpy(pass, c.pass, sizeof pass); }
-  memset(&c, 0, sizeof c);
-  c.version = CFG_VERSION;
-  c.sp = 0;   // setpoint awal 0 supaya motor tidak langsung berputar
-  c.kp = 4.0f; c.ki = 15.0f; c.kd = 0.0f;
-  c.maxPwm = PWM_MAX_HW;
-  c.cpr = 1980;   // 11 pulsa x 4 (quadrature) x rasio gear ~45. Kalibrasi dengan perintah ENC.
-  if (keepWifi) { memcpy(c.ssid, ssid, sizeof ssid); memcpy(c.pass, pass, sizeof pass); }
-}
-
-Config getCfg() {
-  Config c;
-  xSemaphoreTake(cfgMutex, portMAX_DELAY);
-  c = cfg;
-  xSemaphoreGive(cfgMutex);
-  return c;
-}
-
-void markDirty() { cfgDirty = true; cfgChangedAt = millis(); }
-
-void loadConfig() {
-  Config tmp;
-  bool ok = false;
-  if (prefs.begin("motorpid", true)) {
-    if (prefs.getBytesLength("cfg") == sizeof(Config)) {
-      prefs.getBytes("cfg", &tmp, sizeof tmp);
-      uint32_t crc = crc32calc((const uint8_t*)&tmp, offsetof(Config, crc));
-      ok = (tmp.version == CFG_VERSION && crc == tmp.crc);
+// ===================== Utilitas Konfigurasi & Status =====================
+uint32_t calculateCrc32(const uint8_t* data, size_t length) {
+  uint32_t crc = 0xFFFFFFFF;
+  for (size_t i = 0; i < length; i++) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; bit++) {
+      crc = (crc >> 1) ^ (0xEDB88320 & (uint32_t)(-(int32_t)(crc & 1)));
     }
-    prefs.end();
   }
-  if (ok) {
-    cfg = tmp;
-    cfg.ssid[32] = 0; cfg.pass[64] = 0;
+  return ~crc;
+}
+
+void loadDefaultConfig(SystemConfig& config, bool preserveWifi) {
+  char savedSsid[33];
+  char savedPassword[65];
+  if (preserveWifi) {
+    memcpy(savedSsid, config.wifiSsid, sizeof(savedSsid));
+    memcpy(savedPassword, config.wifiPassword, sizeof(savedPassword));
+  }
+  memset(&config, 0, sizeof(config));
+  config.version     = CONFIG_VERSION;
+  config.setpointRpm = 0.0f;    // Setpoint awal 0 supaya motor tidak langsung berputar
+  config.kp          = 4.0f;
+  config.ki          = 15.0f;
+  config.kd          = 0.0f;
+  config.maxPwmDuty  = PWM_MAX_DUTY;
+  config.encoderCpr  = 1980;    // 11 pulsa x 4 (quadrature) x rasio gear ~45. Kalibrasi dengan ENC.
+  if (preserveWifi) {
+    memcpy(config.wifiSsid, savedSsid, sizeof(savedSsid));
+    memcpy(config.wifiPassword, savedPassword, sizeof(savedPassword));
+  }
+}
+
+SystemConfig getConfigCopy() {
+  SystemConfig snapshot;
+  xSemaphoreTake(configMutex, portMAX_DELAY);
+  snapshot = systemConfig;
+  xSemaphoreGive(configMutex);
+  return snapshot;
+}
+
+void markConfigDirty() {
+  isConfigDirty     = true;
+  configChangedAtMs = millis();
+}
+
+void loadConfigFromFlash() {
+  SystemConfig loadedConfig;
+  bool isValid = false;
+  if (nvsPreferences.begin("motorpid", true)) {
+    if (nvsPreferences.getBytesLength("cfg") == sizeof(SystemConfig)) {
+      nvsPreferences.getBytes("cfg", &loadedConfig, sizeof(loadedConfig));
+      uint32_t expectedCrc = calculateCrc32(
+        (const uint8_t*)&loadedConfig, offsetof(SystemConfig, crc32)
+      );
+      isValid = (loadedConfig.version == CONFIG_VERSION && expectedCrc == loadedConfig.crc32);
+    }
+    nvsPreferences.end();
+  }
+
+  if (isValid) {
+    systemConfig = loadedConfig;
+    systemConfig.wifiSsid[32]     = 0;
+    systemConfig.wifiPassword[64] = 0;
     Serial.println("Konfigurasi dimuat dari flash.");
   } else {
-    loadDefaults(cfg, false);
+    loadDefaultConfig(systemConfig, false);
     Serial.println("Konfigurasi di flash kosong/tidak valid, memakai nilai default.");
   }
 }
 
-void saveConfigNow() {
-  Config c = getCfg();
-  c.crc = crc32calc((const uint8_t*)&c, offsetof(Config, crc));
-  if (prefs.begin("motorpid", false)) {
-    prefs.putBytes("cfg", &c, sizeof c);
-    prefs.end();
+void saveConfigToFlash() {
+  SystemConfig configToSave = getConfigCopy();
+  configToSave.crc32 = calculateCrc32(
+    (const uint8_t*)&configToSave, offsetof(SystemConfig, crc32)
+  );
+  if (nvsPreferences.begin("motorpid", false)) {
+    nvsPreferences.putBytes("cfg", &configToSave, sizeof(configToSave));
+    nvsPreferences.end();
   }
-  cfgDirty = false;
+  isConfigDirty = false;
   Serial.println("Konfigurasi disimpan ke flash.");
 }
 
-bool setParam(String key, float v, String& msg) {
+bool setConfigParameter(String key, float value, String& responseMessage) {
   key.toUpperCase();
-  float lo, hi;
-  if      (key == "SP")     { lo = 0; hi = 300; }
-  else if (key == "KP")     { lo = 0; hi = 100; }
-  else if (key == "KI")     { lo = 0; hi = 500; }
-  else if (key == "KD")     { lo = 0; hi = 10; }
-  else if (key == "MAXPWM") { lo = 0; hi = PWM_MAX_HW; }
-  else if (key == "CPR")    { lo = 1; hi = 60000; }
-  else { msg = "ERR parameter tidak dikenal"; return false; }
-  if (isnan(v) || v < lo || v > hi) {
-    msg = "ERR " + key + " harus " + String(lo, 2) + " .. " + String(hi, 2);
+  float minVal = 0.0f;
+  float maxVal = 0.0f;
+
+  if      (key == "SP")     { minVal = 0; maxVal = 300; }
+  else if (key == "KP")     { minVal = 0; maxVal = 100; }
+  else if (key == "KI")     { minVal = 0; maxVal = 500; }
+  else if (key == "KD")     { minVal = 0; maxVal = 10; }
+  else if (key == "MAXPWM") { minVal = 0; maxVal = PWM_MAX_DUTY; }
+  else if (key == "CPR")    { minVal = 1; maxVal = 60000; }
+  else {
+    responseMessage = "ERR parameter tidak dikenal";
     return false;
   }
-  xSemaphoreTake(cfgMutex, portMAX_DELAY);
-  if      (key == "SP")     cfg.sp = v;
-  else if (key == "KP")     cfg.kp = v;
-  else if (key == "KI")     cfg.ki = v;
-  else if (key == "KD")     cfg.kd = v;
-  else if (key == "MAXPWM") cfg.maxPwm = (uint16_t)v;
-  else if (key == "CPR")    cfg.cpr = (uint16_t)v;
-  xSemaphoreGive(cfgMutex);
-  if (key == "KP" || key == "KI" || key == "KD") curVariant = 0;   // gain diubah manual: tidak ada variasi aktif
-  markDirty();
-  msg = "OK " + key + "=" + String(v, 3);
+
+  if (isnan(value) || value < minVal || value > maxVal) {
+    responseMessage = "ERR " + key + " harus " + String(minVal, 2) + " .. " + String(maxVal, 2);
+    return false;
+  }
+
+  xSemaphoreTake(configMutex, portMAX_DELAY);
+  if      (key == "SP")     systemConfig.setpointRpm = value;
+  else if (key == "KP")     systemConfig.kp          = value;
+  else if (key == "KI")     systemConfig.ki          = value;
+  else if (key == "KD")     systemConfig.kd          = value;
+  else if (key == "MAXPWM") systemConfig.maxPwmDuty  = (uint16_t)value;
+  else if (key == "CPR")    systemConfig.encoderCpr  = (uint16_t)value;
+  xSemaphoreGive(configMutex);
+
+  if (key == "KP" || key == "KI" || key == "KD") {
+    activeVariantIndex = 0;   // Gain diubah manual: tidak ada variasi aktif
+  }
+  markConfigDirty();
+  responseMessage = "OK " + key + "=" + String(value, 3);
   return true;
 }
 
-float getParamValue(uint8_t i) {
-  Config c = getCfg();
-  switch (i) { case 0: return c.sp; case 1: return c.kp; case 2: return c.ki; default: return c.kd; }
+float getEditableParamValue(uint8_t paramIndex) {
+  SystemConfig config = getConfigCopy();
+  switch (paramIndex) {
+    case 0:  return config.setpointRpm;
+    case 1:  return config.kp;
+    case 2:  return config.ki;
+    default: return config.kd;
+  }
 }
 
-// Terapkan variasi n (1..NUM_VARIANTS). Hanya Kp/Ki/Kd yang berubah, setpoint tetap.
+// Terapkan variasi 1..PID_VARIANT_COUNT. Hanya Kp/Ki/Kd yang berubah, setpoint tetap.
 // Tidak otomatis disimpan ke flash (ketik SAVE kalau mau disimpan).
-bool setVariant(uint8_t n) {
-  if (n < 1 || n > NUM_VARIANTS) return false;
-  const Variant& v = VARIANTS[n - 1];
-  xSemaphoreTake(cfgMutex, portMAX_DELAY);
-  cfg.kp = v.kp; cfg.ki = v.ki; cfg.kd = v.kd;
-  xSemaphoreGive(cfgMutex);
-  curVariant = n;
-  varLabelUntil = millis() + 800;
+bool applyPidVariant(uint8_t variantNumber) {
+  if (variantNumber < 1 || variantNumber > PID_VARIANT_COUNT) return false;
+  const PidVariant& variant = PID_VARIANTS[variantNumber - 1];
+  xSemaphoreTake(configMutex, portMAX_DELAY);
+  systemConfig.kp = variant.kp;
+  systemConfig.ki = variant.ki;
+  systemConfig.kd = variant.kd;
+  xSemaphoreGive(configMutex);
+
+  activeVariantIndex  = variantNumber;
+  variantLabelUntilMs = millis() + UI_LABEL_DURATION_MS;
   return true;
 }
 
-void cycleVariant(int dir) {
-  int n;
-  if (curVariant == 0) n = (dir > 0) ? 1 : NUM_VARIANTS;
-  else n = ((curVariant - 1 + dir + NUM_VARIANTS) % NUM_VARIANTS) + 1;
-  setVariant((uint8_t)n);
+void cyclePidVariant(int stepDirection) {
+  int nextVariant;
+  if (activeVariantIndex == 0) {
+    nextVariant = (stepDirection > 0) ? 1 : PID_VARIANT_COUNT;
+  } else {
+    nextVariant = ((activeVariantIndex - 1 + stepDirection + PID_VARIANT_COUNT) % PID_VARIANT_COUNT) + 1;
+  }
+  applyPidVariant((uint8_t)nextVariant);
 }
 
-// Membalik pin IN1/IN2. Hanya dipanggil dari taskPID saat output PWM sedang 0.
-void setDirPins(bool rev) {
-  digitalWrite(PIN_IN1, rev ? LOW : HIGH);
-  digitalWrite(PIN_IN2, rev ? HIGH : LOW);
-  dirRev = rev;
+// Membalik pin IN1/IN2. Hanya dipanggil dari pidControlTask saat output PWM sedang 0.
+void applyMotorDirectionPins(bool reverse) {
+  digitalWrite(PIN_MOTOR_IN1, reverse ? LOW : HIGH);
+  digitalWrite(PIN_MOTOR_IN2, reverse ? HIGH : LOW);
+  isDirectionReverse = reverse;
 }
 
-void toggleDirection() { dirReq = !dirReq; }
-
-void setStatus(float rpm, float sp, int pwm) {
-  portENTER_CRITICAL(&statMux);
-  status.rpm = rpm; status.sp = sp; status.pwm = pwm;
-  portEXIT_CRITICAL(&statMux);
+void toggleMotorDirection() {
+  requestedDirectionReverse = !requestedDirectionReverse;
 }
 
-Status getStatus() {
-  Status s;
-  portENTER_CRITICAL(&statMux);
-  s = status;
-  portEXIT_CRITICAL(&statMux);
-  return s;
+void updateMotorStatus(float currentRpm, float setpointRpm, int pwmDuty) {
+  portENTER_CRITICAL(&statusSpinlock);
+  motorStatus.currentRpm  = currentRpm;
+  motorStatus.setpointRpm = setpointRpm;
+  motorStatus.pwmDuty     = pwmDuty;
+  portEXIT_CRITICAL(&statusSpinlock);
 }
 
-void pwmInit() {
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-  ledcAttach(PIN_ENA, PWM_FREQ, PWM_BITS);
+MotorStatus getMotorStatusCopy() {
+  MotorStatus snapshot;
+  portENTER_CRITICAL(&statusSpinlock);
+  snapshot = motorStatus;
+  portEXIT_CRITICAL(&statusSpinlock);
+  return snapshot;
+}
+
+void initMotorPwm() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(PIN_MOTOR_ENA, PWM_FREQUENCY_HZ, PWM_RESOLUTION_BITS);
 #else
-  ledcSetup(0, PWM_FREQ, PWM_BITS);
-  ledcAttachPin(PIN_ENA, 0);
+  ledcSetup(0, PWM_FREQUENCY_HZ, PWM_RESOLUTION_BITS);
+  ledcAttachPin(PIN_MOTOR_ENA, 0);
 #endif
 }
 
-void pwmWrite(uint32_t duty) {
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-  ledcWrite(PIN_ENA, duty);
+void writeMotorPwm(uint32_t dutyCycle) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(PIN_MOTOR_ENA, dutyCycle);
 #else
-  ledcWrite(0, duty);
+  ledcWrite(0, dutyCycle);
 #endif
 }
 
 // ===================== ISR =====================
 // Tabel dekoder quadrature x4: indeks = (state_lama << 2) | state_baru
-static const int8_t DRAM_ATTR QDEC[16] = {0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0};
+static const int8_t DRAM_ATTR QUADRATURE_DECODE_TABLE[16] = {
+  0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0
+};
 
-void IRAM_ATTR encISR() {
-  uint32_t in = REG_READ(GPIO_IN_REG);
-  uint8_t s = (((in >> PIN_ENC_A) & 1) << 1) | ((in >> PIN_ENC_B) & 1);
-  portENTER_CRITICAL_ISR(&encMux);
-  int8_t d = QDEC[(encPrev << 2) | s];
-  encPrev = s;
-  encDelta += d;
-  encTotal += d;
-  portEXIT_CRITICAL_ISR(&encMux);
+void IRAM_ATTR encoderIsr() {
+  uint32_t gpioLevels   = REG_READ(GPIO_IN_REG);
+  uint8_t  currentState = (((gpioLevels >> PIN_ENCODER_A) & 1) << 1) | ((gpioLevels >> PIN_ENCODER_B) & 1);
+  portENTER_CRITICAL_ISR(&encoderSpinlock);
+  int8_t tickDelta = QUADRATURE_DECODE_TABLE[(encoderPrevState << 2) | currentState];
+  encoderPrevState   = currentState;
+  encoderDeltaTicks += tickDelta;
+  encoderTotalTicks += tickDelta;
+  portEXIT_CRITICAL_ISR(&encoderSpinlock);
 }
 
 // ISR tombol hanya membangunkan task tombol. Keadaan tombol dibaca ulang oleh task,
 // jadi interrupt palsu (GPIO36/39 saat WiFi aktif) tidak menyebabkan masalah.
-void IRAM_ATTR btnISR() {
-  if (hBtn == NULL) return;
-  BaseType_t woken = pdFALSE;
-  vTaskNotifyGiveFromISR(hBtn, &woken);
-  if (woken) portYIELD_FROM_ISR();
+void IRAM_ATTR buttonIsr() {
+  if (buttonTaskHandle == NULL) return;
+  BaseType_t higherPriorityTaskWoken = pdFALSE;
+  vTaskNotifyGiveFromISR(buttonTaskHandle, &higherPriorityTaskWoken);
+  if (higherPriorityTaskWoken) portYIELD_FROM_ISR();
 }
 
 // ===================== Task PID =====================
-void taskPID(void*) {
-  TickType_t lastWake = xTaskGetTickCount();
-  uint32_t lastUs = micros();
-  float integ = 0, rpmF = 0, prevRpmF = 0;
-  Config c = getCfg();
-  const uint32_t periodUs = PID_PERIOD_MS * 1000UL;
-  bool dirWait = false;
-  uint32_t dirT0 = 0;
+void pidControlTask(void*) {
+  TickType_t   lastWakeTick   = xTaskGetTickCount();
+  uint32_t     lastCycleUs    = micros();
+  float        integralTerm   = 0.0f;
+  float        filteredRpm    = 0.0f;
+  float        prevFilteredRpm = 0.0f;
+  SystemConfig activeConfig   = getConfigCopy();
+
+  const uint32_t targetPeriodUs = PID_LOOP_PERIOD_MS * 1000UL;
+  bool           isWaitingStop  = false;
+  uint32_t       dirStopStartMs = 0;
 
   for (;;) {
-    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(PID_PERIOD_MS));
+    vTaskDelayUntil(&lastWakeTick, pdMS_TO_TICKS(PID_LOOP_PERIOD_MS));
 
-    uint32_t now = micros();
-    uint32_t per = now - lastUs;
-    lastUs = now;
-    uint32_t jit = per > periodUs ? per - periodUs : periodUs - per;
-    if (jit > maxJitterUs) maxJitterUs = jit;
-    lastPeriodUs = per;
+    uint32_t nowUs    = micros();
+    uint32_t periodUs = nowUs - lastCycleUs;
+    lastCycleUs = nowUs;
+    uint32_t jitterUs = (periodUs > targetPeriodUs) ? (periodUs - targetPeriodUs) : (targetPeriodUs - periodUs);
+    if (jitterUs > pidMaxJitterUs) pidMaxJitterUs = jitterUs;
+    pidLastPeriodUs = periodUs;
 
-    int32_t cnt;
-    portENTER_CRITICAL(&encMux);
-    cnt = encDelta;
-    encDelta = 0;
-    portEXIT_CRITICAL(&encMux);
+    int32_t deltaTicks;
+    portENTER_CRITICAL(&encoderSpinlock);
+    deltaTicks        = encoderDeltaTicks;
+    encoderDeltaTicks = 0;
+    portEXIT_CRITICAL(&encoderSpinlock);
 
     // Ambil konfigurasi terbaru tanpa menunggu; kalau mutex sedang dipakai, pakai salinan lama
-    if (xSemaphoreTake(cfgMutex, 0) == pdTRUE) {
-      c = cfg;
-      xSemaphoreGive(cfgMutex);
+    if (xSemaphoreTake(configMutex, 0) == pdTRUE) {
+      activeConfig = systemConfig;
+      xSemaphoreGive(configMutex);
     }
 
-    float dt = per / 1e6f;
-    if (dt <= 0) dt = PID_PERIOD_MS / 1000.0f;
-    // Nilai absolut: motor hanya berputar satu arah, jadi arah kabel encoder tidak berpengaruh
-    float rpm = fabsf((float)cnt) / (float)c.cpr * 60.0f / dt;
-    rpmF += RPM_ALPHA * (rpm - rpmF);
+    float dtSeconds = periodUs / 1e6f;
+    if (dtSeconds <= 0.0f) dtSeconds = PID_LOOP_PERIOD_MS / 1000.0f;
+
+    // Nilai absolut: arah putar ditangani terpisah oleh IN1/IN2, sehingga polaritas kabel encoder tidak berpengaruh
+    float rawRpm = fabsf((float)deltaTicks) / (float)activeConfig.encoderCpr * 60.0f / dtSeconds;
+    filteredRpm += RPM_FILTER_ALPHA * (rawRpm - filteredRpm);
 
     // Ganti arah: PWM dimatikan sampai motor berhenti, baru IN1/IN2 dibalik, lalu PID jalan lagi
-    bool changing = (dirReq != dirRev);
-    if (changing) {
-      if (!dirWait) { dirWait = true; dirT0 = millis(); }
-      uint32_t el = millis() - dirT0;
-      if (el >= DIR_MIN_STOP_MS && (rpmF < 3.0f || el >= DIR_MAX_STOP_MS)) {
-        setDirPins(dirReq);
-        dirLabelUntil = millis() + 800;
-        dirWait = false;
-        changing = false;
+    bool isChangingDirection = (requestedDirectionReverse != isDirectionReverse);
+    if (isChangingDirection) {
+      if (!isWaitingStop) {
+        isWaitingStop  = true;
+        dirStopStartMs = millis();
+      }
+      uint32_t stopElapsedMs = millis() - dirStopStartMs;
+      if (stopElapsedMs >= DIR_CHANGE_MIN_STOP_MS &&
+          (filteredRpm < 3.0f || stopElapsedMs >= DIR_CHANGE_MAX_STOP_MS)) {
+        applyMotorDirectionPins(requestedDirectionReverse);
+        dirLabelUntilMs     = millis() + UI_LABEL_DURATION_MS;
+        isWaitingStop       = false;
+        isChangingDirection = false;
       }
     } else {
-      dirWait = false;
+      isWaitingStop = false;
     }
 
-    float out = 0;
-    if (changing) {
-      integ = 0;                                         // PWM tetap 0 selama menunggu berhenti
-    } else if (openLoopDuty >= 0) {                             // mode uji tanpa PID
-      integ = 0;
-      int od = openLoopDuty;
-      out = (float)(od > PWM_MAX_HW ? PWM_MAX_HW : od);
-    } else if (c.sp < 0.5f) {
-      integ = 0;
+    float controlOutput = 0.0f;
+    if (isChangingDirection) {
+      integralTerm = 0.0f;   // PWM tetap 0 selama menunggu berhenti
+    } else if (openLoopPwmDuty >= 0) {
+      integralTerm  = 0.0f;  // Mode uji open-loop tanpa PID
+      int manualPwm = openLoopPwmDuty;
+      controlOutput = (float)(manualPwm > PWM_MAX_DUTY ? PWM_MAX_DUTY : manualPwm);
+    } else if (activeConfig.setpointRpm < 0.5f) {
+      integralTerm = 0.0f;
     } else {
-      float err = c.sp - rpmF;
-      float P = c.kp * err;
-      float D = -c.kd * (rpmF - prevRpmF) / dt;      // derivative on measurement
-      float iNew = integ + c.ki * err * dt;
-      float u = P + iNew + D;
-      // Anti-windup: integral tidak ditambah jika output sudah jenuh ke arah yang sama
-      bool satHigh = (u > c.maxPwm) && (err > 0);
-      bool satLow  = (u < 0) && (err < 0);
-      if (!satHigh && !satLow) integ = iNew;
-      integ = constrain(integ, -(float)c.maxPwm, (float)c.maxPwm);
-      out = constrain(P + integ + D, 0.0f, (float)c.maxPwm);
-    }
-    prevRpmF = rpmF;
+      float errorRpm        = activeConfig.setpointRpm - filteredRpm;
+      float proportionalOut = activeConfig.kp * errorRpm;
+      float derivativeOut   = -activeConfig.kd * (filteredRpm - prevFilteredRpm) / dtSeconds;  // Derivative on measurement
+      float nextIntegral    = integralTerm + activeConfig.ki * errorRpm * dtSeconds;
+      float unclampedOutput = proportionalOut + nextIntegral + derivativeOut;
 
-    int duty = (int)(out + 0.5f);
-    pwmWrite(duty);
-    setStatus(rpmF, c.sp, duty);
+      // Anti-windup: integral tidak ditambah jika output sudah jenuh ke arah yang sama
+      bool isSaturatedHigh = (unclampedOutput > activeConfig.maxPwmDuty) && (errorRpm > 0.0f);
+      bool isSaturatedLow  = (unclampedOutput < 0.0f) && (errorRpm < 0.0f);
+      if (!isSaturatedHigh && !isSaturatedLow) {
+        integralTerm = nextIntegral;
+      }
+      integralTerm  = constrain(integralTerm, -(float)activeConfig.maxPwmDuty, (float)activeConfig.maxPwmDuty);
+      controlOutput = constrain(proportionalOut + integralTerm + derivativeOut, 0.0f, (float)activeConfig.maxPwmDuty);
+    }
+    prevFilteredRpm = filteredRpm;
+
+    int pwmDuty = (int)(controlOutput + 0.5f);
+    writeMotorPwm(pwmDuty);
+    updateMotorStatus(filteredRpm, activeConfig.setpointRpm, pwmDuty);
   }
 }
 
-// ===================== Task tombol =====================
-void stepParam(int dir) {
-  uint8_t p = uiParam;
-  float step = PARAM_STEP[p];
-  float v = getParamValue(p) + dir * step;
-  v = roundf(v / step) * step;
-  if (v < 0) v = 0;
-  String msg;
-  setParam(PARAM_KEYS[p], v, msg);
-  uiLabelUntil = 0;
+// ===================== Task Tombol =====================
+void adjustSelectedParameter(int stepDirection) {
+  uint8_t paramIndex = selectedParamIndex;
+  float   stepSize   = PARAM_STEPS[paramIndex];
+  float   newValue   = getEditableParamValue(paramIndex) + stepDirection * stepSize;
+  newValue = roundf(newValue / stepSize) * stepSize;
+  if (newValue < 0.0f) newValue = 0.0f;
+
+  String unusedMessage;
+  setConfigParameter(PARAM_KEYS[paramIndex], newValue, unusedMessage);
+  paramLabelUntilMs = 0;
 }
 
-struct BtnState {
-  bool raw = false, stable = false, longDone = false;
-  uint32_t changedAt = 0, pressedAt = 0, lastRepeat = 0;
+struct ButtonState {
+  bool     rawPressed       = false;
+  bool     stablePressed    = false;
+  bool     longPressHandled = false;
+  uint32_t lastChangeMs     = 0;
+  uint32_t pressedAtMs      = 0;
+  uint32_t lastRepeatMs     = 0;
 };
 
-void taskButton(void*) {
-  BtnState b[NUM_BTNS];
-  const uint32_t DEBOUNCE_MS = 30;
+void buttonInputTask(void*) {
+  ButtonState buttons[BUTTON_COUNT];
+
   for (;;) {
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));        // bangun karena interrupt atau tiap 10 ms
-    uint32_t now = millis();
-    for (int i = 0; i < NUM_BTNS; i++) {
-      bool raw = (digitalRead(BTN_PINS[i]) == LOW);
-      if (raw != b[i].raw) { b[i].raw = raw; b[i].changedAt = now; }
-      if (now - b[i].changedAt >= DEBOUNCE_MS && b[i].stable != raw) {
-        b[i].stable = raw;
-        uiLastAct = now;
-        if (raw) {                                       // baru ditekan
-          b[i].pressedAt = now; b[i].lastRepeat = now; b[i].longDone = false;
-          if (i == 3) toggleDirection();                 // tombol putar arah (jika dipasang)
-          else if (i != 0 && uiMode == UI_EDIT) stepParam(i == 1 ? 1 : -1);
-          else if (i != 0 && uiMode == UI_RUN) cycleVariant(i == 1 ? 1 : -1);   // mode RUN: pilih variasi demo
-        } else if (i == 0 && !b[i].longDone) {           // MODE dilepas sebelum 1,5 s: tekan singkat
-          if (uiMode == UI_RUN) { uiMode = UI_EDIT; uiParam = 0; }
-          else uiParam = (uiParam + 1) % 4;
-          uiLabelUntil = now + 800;
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));   // Bangun karena interrupt atau tiap 10 ms
+    uint32_t nowMs = millis();
+
+    for (int i = 0; i < BUTTON_COUNT; i++) {
+      bool isRawPressed = (digitalRead(BUTTON_PINS[i]) == LOW);
+      if (isRawPressed != buttons[i].rawPressed) {
+        buttons[i].rawPressed   = isRawPressed;
+        buttons[i].lastChangeMs = nowMs;
+      }
+
+      if (nowMs - buttons[i].lastChangeMs >= BUTTON_DEBOUNCE_MS &&
+          buttons[i].stablePressed != isRawPressed) {
+        buttons[i].stablePressed = isRawPressed;
+        lastUiActivityMs = nowMs;
+
+        if (isRawPressed) {                                    // Baru ditekan
+          buttons[i].pressedAtMs      = nowMs;
+          buttons[i].lastRepeatMs     = nowMs;
+          buttons[i].longPressHandled = false;
+
+          if (i == 3) {
+            toggleMotorDirection();                            // Tombol putar arah (jika dipasang)
+          } else if (i != 0 && currentUiMode == UI_MODE_EDIT) {
+            adjustSelectedParameter(i == 1 ? 1 : -1);
+          } else if (i != 0 && currentUiMode == UI_MODE_RUN) {
+            cyclePidVariant(i == 1 ? 1 : -1);                  // Mode RUN: pilih variasi demo
+          }
+        } else if (i == 0 && !buttons[i].longPressHandled) {   // MODE dilepas sebelum 1,5 s: tekan singkat
+          if (currentUiMode == UI_MODE_RUN) {
+            currentUiMode      = UI_MODE_EDIT;
+            selectedParamIndex = 0;
+          } else {
+            selectedParamIndex = (selectedParamIndex + 1) % 4;
+          }
+          paramLabelUntilMs = nowMs + UI_LABEL_DURATION_MS;
         }
       }
-      if (b[i].stable) {                                 // sedang ditahan
-        if (i == 0 && !b[i].longDone && now - b[i].pressedAt >= 1500) {
-          b[i].longDone = true;
-          if (uiMode == UI_EDIT) { uiMode = UI_RUN; xTaskNotifyGive(hCfg); }   // keluar dan simpan
+
+      if (buttons[i].stablePressed) {                          // Sedang ditahan
+        if (i == 0 && !buttons[i].longPressHandled &&
+            nowMs - buttons[i].pressedAtMs >= BUTTON_LONG_PRESS_MS) {
+          buttons[i].longPressHandled = true;
+          if (currentUiMode == UI_MODE_EDIT) {
+            currentUiMode = UI_MODE_RUN;
+            xTaskNotifyGive(configTaskHandle);                 // Keluar dan simpan ke flash
+          }
         }
-        if ((i == 1 || i == 2) && uiMode == UI_EDIT && now - b[i].pressedAt > 500 && now - b[i].lastRepeat >= 80) {
-          stepParam(i == 1 ? 1 : -1);                    // tahan untuk ulang otomatis
-          b[i].lastRepeat = now;
+        if ((i == 1 || i == 2) && currentUiMode == UI_MODE_EDIT &&
+            nowMs - buttons[i].pressedAtMs > BUTTON_REPEAT_DELAY_MS &&
+            nowMs - buttons[i].lastRepeatMs >= BUTTON_REPEAT_INTERVAL_MS) {
+          adjustSelectedParameter(i == 1 ? 1 : -1);            // Tahan untuk ulang otomatis
+          buttons[i].lastRepeatMs = nowMs;
         }
       }
     }
-    if (uiMode == UI_EDIT && now - uiLastAct > 15000) uiMode = UI_RUN;
+
+    if (currentUiMode == UI_MODE_EDIT && nowMs - lastUiActivityMs > UI_EDIT_TIMEOUT_MS) {
+      currentUiMode = UI_MODE_RUN;
+    }
   }
 }
 
-// ===================== Task display =====================
-void encodeInt(int v, uint8_t* buf) {
-  if (v < 0) v = 0;
-  if (v > 9999) v = 9999;
-  for (int i = 0; i < 4; i++) buf[i] = 0;
-  int i = 3;
-  do { buf[i--] = DIGITS[v % 10]; v /= 10; } while (v > 0 && i >= 0);
+// ===================== Task Display =====================
+void encodeIntegerToSegments(int value, uint8_t* segmentBuffer) {
+  if (value < 0) value = 0;
+  if (value > 9999) value = 9999;
+  for (int i = 0; i < 4; i++) segmentBuffer[i] = 0;
+
+  int digitPos = 3;
+  do {
+    segmentBuffer[digitPos--] = SEVEN_SEG_DIGITS[value % 10];
+    value /= 10;
+  } while (value > 0 && digitPos >= 0);
 }
 
-void encodeFloat(float v, uint8_t* buf) {
-  if (v < 0) v = 0;
-  if (v < 99.995f) {                                     // 2 desimal: "0.80", "12.50"
-    int x = (int)lroundf(v * 100);
-    buf[0] = (x >= 1000) ? DIGITS[x / 1000] : 0;
-    buf[1] = DIGITS[(x / 100) % 10] | 0x80;
-    buf[2] = DIGITS[(x / 10) % 10];
-    buf[3] = DIGITS[x % 10];
-  } else if (v < 999.95f) {                              // 1 desimal: "150.5"
-    int x = (int)lroundf(v * 10);
-    buf[0] = (x >= 1000) ? DIGITS[x / 1000] : 0;
-    buf[1] = DIGITS[(x / 100) % 10];
-    buf[2] = DIGITS[(x / 10) % 10] | 0x80;
-    buf[3] = DIGITS[x % 10];
+void encodeFloatToSegments(float value, uint8_t* segmentBuffer) {
+  if (value < 0.0f) value = 0.0f;
+  if (value < 99.995f) {                                       // 2 desimal: "0.80", "12.50"
+    int scaled = (int)lroundf(value * 100.0f);
+    segmentBuffer[0] = (scaled >= 1000) ? SEVEN_SEG_DIGITS[scaled / 1000] : 0;
+    segmentBuffer[1] = SEVEN_SEG_DIGITS[(scaled / 100) % 10] | 0x80;
+    segmentBuffer[2] = SEVEN_SEG_DIGITS[(scaled / 10) % 10];
+    segmentBuffer[3] = SEVEN_SEG_DIGITS[scaled % 10];
+  } else if (value < 999.95f) {                                // 1 desimal: "150.5"
+    int scaled = (int)lroundf(value * 10.0f);
+    segmentBuffer[0] = (scaled >= 1000) ? SEVEN_SEG_DIGITS[scaled / 1000] : 0;
+    segmentBuffer[1] = SEVEN_SEG_DIGITS[(scaled / 100) % 10];
+    segmentBuffer[2] = SEVEN_SEG_DIGITS[(scaled / 10) % 10] | 0x80;
+    segmentBuffer[3] = SEVEN_SEG_DIGITS[scaled % 10];
   } else {
-    encodeInt((int)lroundf(v), buf);
+    encodeIntegerToSegments((int)lroundf(value), segmentBuffer);
   }
 }
 
-void buildDisplay(uint8_t* buf) {
-  if (millis() < varLabelUntil) {                        // sebentar tampilkan "A   n" saat ganti variasi
-    buf[0] = 0x77; buf[1] = 0; buf[2] = 0; buf[3] = DIGITS[curVariant % 10];
+void buildDisplayBuffer(uint8_t* segmentBuffer) {
+  uint32_t nowMs = millis();
+  if (nowMs < variantLabelUntilMs) {                           // Sebentar tampilkan "A   n" saat ganti variasi
+    segmentBuffer[0] = 0x77;
+    segmentBuffer[1] = 0;
+    segmentBuffer[2] = 0;
+    segmentBuffer[3] = SEVEN_SEG_DIGITS[activeVariantIndex % 10];
     return;
   }
-  if (millis() < dirLabelUntil) {                        // sebentar tampilkan "d   F" (maju) / "d   r" (mundur)
-    buf[0] = 0x5E; buf[1] = 0; buf[2] = 0; buf[3] = dirRev ? 0x50 : 0x71;
+  if (nowMs < dirLabelUntilMs) {                               // Sebentar tampilkan "d   F" (maju) / "d   r" (mundur)
+    segmentBuffer[0] = 0x5E;
+    segmentBuffer[1] = 0;
+    segmentBuffer[2] = 0;
+    segmentBuffer[3] = isDirectionReverse ? 0x50 : 0x71;
     return;
   }
-  if (uiMode == UI_EDIT) {
-    uint8_t p = uiParam;
-    if (millis() < uiLabelUntil) memcpy(buf, LABELS[p], 4);
-    else if (p == 0) encodeInt((int)lroundf(getParamValue(0)), buf);
-    else encodeFloat(getParamValue(p), buf);
+  if (currentUiMode == UI_MODE_EDIT) {
+    uint8_t paramIndex = selectedParamIndex;
+    if (nowMs < paramLabelUntilMs) {
+      memcpy(segmentBuffer, SEVEN_SEG_PARAM_LABELS[paramIndex], 4);
+    } else if (paramIndex == 0) {
+      encodeIntegerToSegments((int)lroundf(getEditableParamValue(0)), segmentBuffer);
+    } else {
+      encodeFloatToSegments(getEditableParamValue(paramIndex), segmentBuffer);
+    }
   } else {
-    Status s = getStatus();
-    encodeInt((int)lroundf(s.rpm), buf);
+    MotorStatus statusSnapshot = getMotorStatusCopy();
+    encodeIntegerToSegments((int)lroundf(statusSnapshot.currentRpm), segmentBuffer);
   }
 }
 
-void taskDisplay(void*) {
-  uint8_t buf[4] = {0x40, 0x40, 0x40, 0x40};             // "----"
-  uint8_t cur = 0;
-  uint16_t tick = 0;
-  TickType_t lastWake = xTaskGetTickCount();
+void displayMultiplexTask(void*) {
+  uint8_t    segmentBuffer[4] = {0x40, 0x40, 0x40, 0x40};      // "----"
+  uint8_t    activeDigit      = 0;
+  uint16_t   refreshCounter   = 0;
+  TickType_t lastWakeTick     = xTaskGetTickCount();
+
   for (;;) {
-    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(DISP_PERIOD_MS));
-    if (tick++ % 50 == 0) buildDisplay(buf);              // isi diperbarui tiap 100 ms
-    for (int d = 0; d < 4; d++) digitalWrite(DIG_PINS[d], DIG_OFF);
-    for (int s = 0; s < 8; s++) digitalWrite(SEG_PINS[s], ((buf[cur] >> s) & 1) ? SEG_ON : SEG_OFF);
-    digitalWrite(DIG_PINS[cur], DIG_ON);
-    cur = (cur + 1) & 3;
+    vTaskDelayUntil(&lastWakeTick, pdMS_TO_TICKS(DISPLAY_REFRESH_PERIOD_MS));
+    if (refreshCounter++ % 50 == 0) {
+      buildDisplayBuffer(segmentBuffer);                       // Isi diperbarui tiap 100 ms
+    }
+    for (int d = 0; d < 4; d++) digitalWrite(DIGIT_PINS[d], DIGIT_OFF);
+    for (int s = 0; s < 8; s++) {
+      digitalWrite(SEGMENT_PINS[s], ((segmentBuffer[activeDigit] >> s) & 1) ? SEGMENT_ON : SEGMENT_OFF);
+    }
+    digitalWrite(DIGIT_PINS[activeDigit], DIGIT_ON);
+    activeDigit = (activeDigit + 1) & 3;
   }
 }
 
-// ===================== Perintah (UART dan web) =====================
-String handleCommand(String in) {
-  in.trim();
-  if (in.length() == 0) return "";
-  int sp = in.indexOf(' ');
-  String cmd = (sp < 0) ? in : in.substring(0, sp);
-  String rest = (sp < 0) ? "" : in.substring(sp + 1);
-  cmd.toUpperCase();
-  rest.trim();
+// ===================== Perintah (UART dan WebSocket) =====================
+String processCommand(String rawInput) {
+  rawInput.trim();
+  if (rawInput.length() == 0) return "";
 
-  if (cmd == "HELP") {
+  int    spaceIdx = rawInput.indexOf(' ');
+  String command  = (spaceIdx < 0) ? rawInput : rawInput.substring(0, spaceIdx);
+  String args     = (spaceIdx < 0) ? "" : rawInput.substring(spaceIdx + 1);
+  command.toUpperCase();
+  args.trim();
+
+  if (command == "HELP") {
     return "Perintah: GET | SET SP|KP|KI|KD|MAXPWM|CPR <nilai> | SAVE | DEFAULT | "
            "SSID <nama> | PASS <password> | WIFICLEAR | RESTART | ENC | ENCZERO | STATS | BTNMON | OPEN <0..1023>|OFF | VAR [1..4] | DIR [FWD|REV]";
   }
-  if (cmd == "GET") {
-    Config c = getCfg();
-    Status s = getStatus();
-    char b[220];
-    snprintf(b, sizeof b, "SP=%.1f KP=%.3f KI=%.3f KD=%.3f MAXPWM=%u CPR=%u SSID=%s RPM=%.1f PWM=%d",
-             c.sp, c.kp, c.ki, c.kd, c.maxPwm, c.cpr, c.ssid[0] ? c.ssid : "(kosong)", s.rpm, s.pwm);
-    return String(b);
+  if (command == "GET") {
+    SystemConfig config         = getConfigCopy();
+    MotorStatus  statusSnapshot = getMotorStatusCopy();
+    char         buffer[220];
+    snprintf(buffer, sizeof(buffer),
+             "SP=%.1f KP=%.3f KI=%.3f KD=%.3f MAXPWM=%u CPR=%u SSID=%s RPM=%.1f PWM=%d",
+             config.setpointRpm, config.kp, config.ki, config.kd,
+             config.maxPwmDuty, config.encoderCpr,
+             config.wifiSsid[0] ? config.wifiSsid : "(kosong)",
+             statusSnapshot.currentRpm, statusSnapshot.pwmDuty);
+    return String(buffer);
   }
-  if (cmd == "SET") {
-    int sp2 = rest.indexOf(' ');
-    if (sp2 < 0) return "ERR format: SET <PARAM> <nilai>";
-    String key = rest.substring(0, sp2);
-    String val = rest.substring(sp2 + 1);
-    val.trim();
-    if (val.length() == 0) return "ERR nilai kosong";
-    String msg;
-    setParam(key, val.toFloat(), msg);
-    return msg;
+  if (command == "SET") {
+    int argSpaceIdx = args.indexOf(' ');
+    if (argSpaceIdx < 0) return "ERR format: SET <PARAM> <nilai>";
+    String paramKey = args.substring(0, argSpaceIdx);
+    String paramVal = args.substring(argSpaceIdx + 1);
+    paramVal.trim();
+    if (paramVal.length() == 0) return "ERR nilai kosong";
+    String responseMessage;
+    setConfigParameter(paramKey, paramVal.toFloat(), responseMessage);
+    return responseMessage;
   }
-  if (cmd == "SAVE") { saveConfigNow(); return "OK disimpan"; }
-  if (cmd == "DEFAULT") {
-    xSemaphoreTake(cfgMutex, portMAX_DELAY);
-    loadDefaults(cfg, true);
-    xSemaphoreGive(cfgMutex);
-    curVariant = 0;
-    markDirty();
+  if (command == "SAVE") {
+    saveConfigToFlash();
+    return "OK disimpan";
+  }
+  if (command == "DEFAULT") {
+    xSemaphoreTake(configMutex, portMAX_DELAY);
+    loadDefaultConfig(systemConfig, true);
+    xSemaphoreGive(configMutex);
+    activeVariantIndex = 0;
+    markConfigDirty();
     return "OK nilai default dipakai (WiFi tidak diubah)";
   }
-  if (cmd == "SSID") {
-    if (rest.length() == 0 || rest.length() > 32) return "ERR SSID 1..32 karakter";
-    xSemaphoreTake(cfgMutex, portMAX_DELAY);
-    strncpy(cfg.ssid, rest.c_str(), 32); cfg.ssid[32] = 0;
-    xSemaphoreGive(cfgMutex);
-    markDirty();
+  if (command == "SSID") {
+    if (args.length() == 0 || args.length() > 32) return "ERR SSID 1..32 karakter";
+    xSemaphoreTake(configMutex, portMAX_DELAY);
+    strncpy(systemConfig.wifiSsid, args.c_str(), 32);
+    systemConfig.wifiSsid[32] = 0;
+    xSemaphoreGive(configMutex);
+    markConfigDirty();
     return "OK SSID diubah. Ketik SAVE lalu RESTART.";
   }
-  if (cmd == "PASS") {
-    if (rest.length() > 64 || (rest.length() > 0 && rest.length() < 8))
+  if (command == "PASS") {
+    if (args.length() > 64 || (args.length() > 0 && args.length() < 8)) {
       return "ERR password 8..64 karakter (atau kosong untuk jaringan terbuka)";
-    xSemaphoreTake(cfgMutex, portMAX_DELAY);
-    strncpy(cfg.pass, rest.c_str(), 64); cfg.pass[64] = 0;
-    xSemaphoreGive(cfgMutex);
-    markDirty();
+    }
+    xSemaphoreTake(configMutex, portMAX_DELAY);
+    strncpy(systemConfig.wifiPassword, args.c_str(), 64);
+    systemConfig.wifiPassword[64] = 0;
+    xSemaphoreGive(configMutex);
+    markConfigDirty();
     return "OK password diubah. Ketik SAVE lalu RESTART.";
   }
-  if (cmd == "WIFICLEAR") {
-    xSemaphoreTake(cfgMutex, portMAX_DELAY);
-    cfg.ssid[0] = 0; cfg.pass[0] = 0;
-    xSemaphoreGive(cfgMutex);
-    saveConfigNow();
-    restartAt = millis() + 500;
+  if (command == "WIFICLEAR") {
+    xSemaphoreTake(configMutex, portMAX_DELAY);
+    systemConfig.wifiSsid[0]     = 0;
+    systemConfig.wifiPassword[0] = 0;
+    xSemaphoreGive(configMutex);
+    saveConfigToFlash();
+    scheduledRestartAtMs = millis() + 500;
     return "OK WiFi dihapus, restart ke mode AP...";
   }
-  if (cmd == "OPEN") {
-    if (rest.length() == 0 || rest.equalsIgnoreCase("OFF")) { openLoopDuty = -1; return "OK mode PID aktif kembali"; }
-    int d = rest.toInt();
-    if (d < 0 || d > PWM_MAX_HW) return "ERR OPEN 0..1023, atau OPEN OFF";
-    openLoopDuty = d;
-    return "OK PWM tetap " + String(d) + " (tanpa PID). Ketik OPEN OFF untuk kembali ke PID.";
-  }
-  if (cmd == "DIR") {
-    String a = rest;
-    a.toUpperCase();
-    if (a.length() == 0 || a == "TOGGLE") dirReq = !dirReq;
-    else if (a == "FWD" || a == "F" || a == "MAJU") dirReq = false;
-    else if (a == "REV" || a == "R" || a == "MUNDUR") dirReq = true;
-    else return "ERR DIR FWD | REV (atau DIR saja untuk membalik)";
-    if (dirReq == dirRev) return String("OK arah tetap ") + (dirRev ? "MUNDUR" : "MAJU");
-    return String("OK arah diminta: ") + (dirReq ? "MUNDUR" : "MAJU") + " (motor berhenti sebentar dulu)";
-  }
-  if (cmd == "VAR") {
-    if (rest.length() == 0) {                            // VAR saja: tampilkan daftar variasi
-      String s = "Variasi: ";
-      for (int i = 0; i < NUM_VARIANTS; i++) {
-        char vb[90];
-        snprintf(vb, sizeof vb, "%d=%s(KP=%.2f KI=%.2f KD=%.2f) ", i + 1, VARIANTS[i].name,
-                 VARIANTS[i].kp, VARIANTS[i].ki, VARIANTS[i].kd);
-        s += vb;
-      }
-      s += "| aktif=" + String((int)curVariant);
-      return s;
+  if (command == "OPEN") {
+    if (args.length() == 0 || args.equalsIgnoreCase("OFF")) {
+      openLoopPwmDuty = -1;
+      return "OK mode PID aktif kembali";
     }
-    int n = rest.toInt();
-    if (!setVariant((uint8_t)n)) return "ERR VAR 1.." + String(NUM_VARIANTS);
-    char vb[120];
-    snprintf(vb, sizeof vb, "OK VAR %d (%s): KP=%.3f KI=%.3f KD=%.3f", n, VARIANTS[n - 1].name,
-             VARIANTS[n - 1].kp, VARIANTS[n - 1].ki, VARIANTS[n - 1].kd);
-    return String(vb);
+    int duty = args.toInt();
+    if (duty < 0 || duty > PWM_MAX_DUTY) return "ERR OPEN 0..1023, atau OPEN OFF";
+    openLoopPwmDuty = duty;
+    return "OK PWM tetap " + String(duty) + " (tanpa PID). Ketik OPEN OFF untuk kembali ke PID.";
   }
-  if (cmd == "BTNMON") {
-    btnMon = !btnMon;
-    return btnMon ? "Monitor tombol ON (1 = terbaca ditekan). Ketik BTNMON lagi untuk berhenti."
-                  : "Monitor tombol OFF";
+  if (command == "DIR") {
+    String dirArg = args;
+    dirArg.toUpperCase();
+    if (dirArg.length() == 0 || dirArg == "TOGGLE")            requestedDirectionReverse = !requestedDirectionReverse;
+    else if (dirArg == "FWD" || dirArg == "F" || dirArg == "MAJU")   requestedDirectionReverse = false;
+    else if (dirArg == "REV" || dirArg == "R" || dirArg == "MUNDUR") requestedDirectionReverse = true;
+    else return "ERR DIR FWD | REV (atau DIR saja untuk membalik)";
+
+    if (requestedDirectionReverse == isDirectionReverse) {
+      return String("OK arah tetap ") + (isDirectionReverse ? "MUNDUR" : "MAJU");
+    }
+    return String("OK arah diminta: ") + (requestedDirectionReverse ? "MUNDUR" : "MAJU") +
+           " (motor berhenti sebentar dulu)";
   }
-  if (cmd == "RESTART") { restartAt = millis() + 500; return "OK restart..."; }
-  if (cmd == "ENC") {
-    int32_t t;
-    portENTER_CRITICAL(&encMux); t = encTotal; portEXIT_CRITICAL(&encMux);
-    return "ENC total=" + String(t);
+  if (command == "VAR") {
+    if (args.length() == 0) {
+      String summary = "Variasi: ";
+      for (int i = 0; i < PID_VARIANT_COUNT; i++) {
+        char entryBuf[90];
+        snprintf(entryBuf, sizeof(entryBuf), "%d=%s(KP=%.2f KI=%.2f KD=%.2f) ",
+                 i + 1, PID_VARIANTS[i].name,
+                 PID_VARIANTS[i].kp, PID_VARIANTS[i].ki, PID_VARIANTS[i].kd);
+        summary += entryBuf;
+      }
+      summary += "| aktif=" + String((int)activeVariantIndex);
+      return summary;
+    }
+    int variantNum = args.toInt();
+    if (!applyPidVariant((uint8_t)variantNum)) {
+      return "ERR VAR 1.." + String(PID_VARIANT_COUNT);
+    }
+    char replyBuf[120];
+    snprintf(replyBuf, sizeof(replyBuf), "OK VAR %d (%s): KP=%.3f KI=%.3f KD=%.3f",
+             variantNum, PID_VARIANTS[variantNum - 1].name,
+             PID_VARIANTS[variantNum - 1].kp,
+             PID_VARIANTS[variantNum - 1].ki,
+             PID_VARIANTS[variantNum - 1].kd);
+    return String(replyBuf);
   }
-  if (cmd == "ENCZERO") {
-    portENTER_CRITICAL(&encMux); encTotal = 0; portEXIT_CRITICAL(&encMux);
+  if (command == "BTNMON") {
+    isButtonMonitorEnabled = !isButtonMonitorEnabled;
+    return isButtonMonitorEnabled
+             ? "Monitor tombol ON (1 = terbaca ditekan). Ketik BTNMON lagi untuk berhenti."
+             : "Monitor tombol OFF";
+  }
+  if (command == "RESTART") {
+    scheduledRestartAtMs = millis() + 500;
+    return "OK restart...";
+  }
+  if (command == "ENC") {
+    int32_t totalTicks;
+    portENTER_CRITICAL(&encoderSpinlock);
+    totalTicks = encoderTotalTicks;
+    portEXIT_CRITICAL(&encoderSpinlock);
+    return "ENC total=" + String(totalTicks);
+  }
+  if (command == "ENCZERO") {
+    portENTER_CRITICAL(&encoderSpinlock);
+    encoderTotalTicks = 0;
+    portEXIT_CRITICAL(&encoderSpinlock);
     return "OK ENC=0";
   }
-  if (cmd == "STATS") {
-    char b[400];
-    snprintf(b, sizeof b,
+  if (command == "STATS") {
+    char buffer[400];
+    snprintf(buffer, sizeof(buffer),
              "Periode PID terakhir=%lu us, jitter maks=%lu us | Sisa stack (byte): PID=%u BTN=%u DISP=%u UART=%u WEB=%u CFG=%u | "
              "Heap bebas=%u | Uptime=%lu s | WiFi=%s IP=%s",
-             (unsigned long)lastPeriodUs, (unsigned long)maxJitterUs,
-             uxTaskGetStackHighWaterMark(hPID), uxTaskGetStackHighWaterMark(hBtn),
-             uxTaskGetStackHighWaterMark(hDisp), uxTaskGetStackHighWaterMark(hUART),
-             uxTaskGetStackHighWaterMark(hWeb), uxTaskGetStackHighWaterMark(hCfg),
-             (unsigned)ESP.getFreeHeap(), (unsigned long)(millis() / 1000),
-             apMode ? "AP" : "STA",
-             apMode ? WiFi.softAPIP().toString().c_str() : WiFi.localIP().toString().c_str());
-    maxJitterUs = 0;
-    return String(b);
+             (unsigned long)pidLastPeriodUs, (unsigned long)pidMaxJitterUs,
+             uxTaskGetStackHighWaterMark(pidTaskHandle),
+             uxTaskGetStackHighWaterMark(buttonTaskHandle),
+             uxTaskGetStackHighWaterMark(displayTaskHandle),
+             uxTaskGetStackHighWaterMark(uartTaskHandle),
+             uxTaskGetStackHighWaterMark(webTaskHandle),
+             uxTaskGetStackHighWaterMark(configTaskHandle),
+             (unsigned)ESP.getFreeHeap(),
+             (unsigned long)(millis() / 1000),
+             isAccessPointMode ? "AP" : "STA",
+             isAccessPointMode ? WiFi.softAPIP().toString().c_str() : WiFi.localIP().toString().c_str());
+    pidMaxJitterUs = 0;
+    return String(buffer);
   }
   return "ERR perintah tidak dikenal, ketik HELP";
 }
 
-void taskUART(void*) {
-  String line;
-  uint32_t lastMon = 0;
+void uartCliTask(void*) {
+  String   inputLine;
+  uint32_t lastMonitorPrintMs = 0;
+
   for (;;) {
-    if (btnMon && millis() - lastMon >= 300) {
-      lastMon = millis();
-#if USE_DIR_BUTTON
-      Serial.printf("DIR(D36)=%d  ", digitalRead(PIN_BTN_DIR) == LOW);
+    if (isButtonMonitorEnabled && millis() - lastMonitorPrintMs >= 300) {
+      lastMonitorPrintMs = millis();
+#if ENABLE_DIR_BUTTON
+      Serial.printf("DIR(D36)=%d  ", digitalRead(PIN_BUTTON_DIR) == LOW);
 #endif
       Serial.printf("MODE(D34)=%d  UP(D35)=%d  DOWN(D39)=%d\n",
-                    digitalRead(PIN_BTN_MODE) == LOW, digitalRead(PIN_BTN_UP) == LOW, digitalRead(PIN_BTN_DOWN) == LOW);
+                    digitalRead(PIN_BUTTON_MODE) == LOW,
+                    digitalRead(PIN_BUTTON_UP) == LOW,
+                    digitalRead(PIN_BUTTON_DOWN) == LOW);
     }
+
     while (Serial.available()) {
-      char ch = (char)Serial.read();
-      if (ch == '\n' || ch == '\r') {
-        if (line.length()) { Serial.println(handleCommand(line)); line = ""; }
-      } else if (line.length() < 120) {
-        line += ch;
+      char rxChar = (char)Serial.read();
+      if (rxChar == '\n' || rxChar == '\r') {
+        if (inputLine.length()) {
+          Serial.println(processCommand(inputLine));
+          inputLine = "";
+        }
+      } else if (inputLine.length() < 120) {
+        inputLine += rxChar;
       }
     }
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
-// ===================== Task konfigurasi (penyimpanan flash) =====================
-void taskConfig(void*) {
+// ===================== Task Konfigurasi (Penyimpanan Flash) =====================
+void configPersistenceTask(void*) {
   for (;;) {
-    bool force = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200)) > 0;
-    if (cfgDirty && (force || millis() - cfgChangedAt > SAVE_DELAY_MS)) saveConfigNow();
-    if (restartAt && (int32_t)(millis() - restartAt) >= 0) {
-      if (cfgDirty) saveConfigNow();
+    bool isForcedSave = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200)) > 0;
+    if (isConfigDirty && (isForcedSave || millis() - configChangedAtMs > CONFIG_SAVE_DELAY_MS)) {
+      saveConfigToFlash();
+    }
+    if (scheduledRestartAtMs && (int32_t)(millis() - scheduledRestartAtMs) >= 0) {
+      if (isConfigDirty) saveConfigToFlash();
       ESP.restart();
     }
   }
 }
 
-// ===================== Web =====================
+// ===================== Web & WebSocket =====================
 const char INDEX_HTML[] = R"rawliteral(
 <!DOCTYPE html><html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -928,138 +1127,168 @@ Password (kosongkan jika jaringan terbuka)<input name="pass" type="password" max
 <p><a href="/">Kembali ke dashboard</a></p></body></html>
 )rawliteral";
 
-void handleWifiPost() {
-  String s = server.arg("ssid");
-  String p = server.arg("pass");
-  s.trim();
-  if (s.length() == 0 || s.length() > 32 || p.length() > 64 || (p.length() > 0 && p.length() < 8)) {
-    server.send(400, "text/html", "<p>SSID 1..32 karakter, password kosong atau 8..64 karakter.</p><a href='/wifi'>Kembali</a>");
+void handleWifiConfigPost() {
+  String ssidInput     = httpServer.arg("ssid");
+  String passwordInput = httpServer.arg("pass");
+  ssidInput.trim();
+
+  if (ssidInput.length() == 0 || ssidInput.length() > 32 ||
+      passwordInput.length() > 64 || (passwordInput.length() > 0 && passwordInput.length() < 8)) {
+    httpServer.send(400, "text/html",
+                    "<p>SSID 1..32 karakter, password kosong atau 8..64 karakter.</p><a href='/wifi'>Kembali</a>");
     return;
   }
-  xSemaphoreTake(cfgMutex, portMAX_DELAY);
-  strncpy(cfg.ssid, s.c_str(), 32); cfg.ssid[32] = 0;
-  strncpy(cfg.pass, p.c_str(), 64); cfg.pass[64] = 0;
-  xSemaphoreGive(cfgMutex);
-  saveConfigNow();
-  server.send(200, "text/html", "<p>Tersimpan. ESP32 restart dan mencoba terhubung ke jaringan tersebut.</p>");
-  restartAt = millis() + 1500;
+
+  xSemaphoreTake(configMutex, portMAX_DELAY);
+  strncpy(systemConfig.wifiSsid, ssidInput.c_str(), 32);
+  systemConfig.wifiSsid[32] = 0;
+  strncpy(systemConfig.wifiPassword, passwordInput.c_str(), 64);
+  systemConfig.wifiPassword[64] = 0;
+  xSemaphoreGive(configMutex);
+
+  saveConfigToFlash();
+  httpServer.send(200, "text/html",
+                  "<p>Tersimpan. ESP32 restart dan mencoba terhubung ke jaringan tersebut.</p>");
+  scheduledRestartAtMs = millis() + 1500;
 }
 
-void wsEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t len) {
-  if (type == WStype_TEXT) {
-    String c;
-    c.reserve(len);
-    for (size_t i = 0; i < len; i++) c += (char)payload[i];
-    String r = handleCommand(c);
-    if (r.length()) ws.sendTXT(num, r);
+void handleWebSocketEvent(uint8_t clientNum, WStype_t eventType, uint8_t* payload, size_t length) {
+  if (eventType == WStype_TEXT) {
+    String commandText;
+    commandText.reserve(length);
+    for (size_t i = 0; i < length; i++) commandText += (char)payload[i];
+    String response = processCommand(commandText);
+    if (response.length()) webSocketServer.sendTXT(clientNum, response);
   }
 }
 
-void taskWeb(void*) {
-  Config c = getCfg();
-  bool connected = false;
-  if (c.ssid[0]) {
-    Serial.printf("Menghubungkan ke WiFi \"%s\"...\n", c.ssid);
+void webServerTask(void*) {
+  SystemConfig config      = getConfigCopy();
+  bool         isConnected = false;
+
+  if (config.wifiSsid[0]) {
+    Serial.printf("Menghubungkan ke WiFi \"%s\"...\n", config.wifiSsid);
     WiFi.mode(WIFI_STA);
-    WiFi.begin(c.ssid, c.pass);
-    uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_TIMEOUT_MS) vTaskDelay(pdMS_TO_TICKS(250));
-    connected = (WiFi.status() == WL_CONNECTED);
+    WiFi.begin(config.wifiSsid, config.wifiPassword);
+    uint32_t connectStartMs = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - connectStartMs < WIFI_CONNECT_TIMEOUT_MS) {
+      vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    isConnected = (WiFi.status() == WL_CONNECTED);
   }
-  if (connected) {
-    apMode = false;
+
+  if (isConnected) {
+    isAccessPointMode = false;
     WiFi.setAutoReconnect(true);
     MDNS.begin("motorpid");
-    Serial.printf("WiFi terhubung. Buka http://%s atau http://motorpid.local\n", WiFi.localIP().toString().c_str());
+    Serial.printf("WiFi terhubung. Buka http://%s atau http://motorpid.local\n",
+                  WiFi.localIP().toString().c_str());
   } else {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID, AP_PASS);
-    apMode = true;
+    WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD);
+    isAccessPointMode = true;
     Serial.printf("Mode Access Point. SSID: %s, password: %s, buka http://%s\n",
-                  AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str());
+                  WIFI_AP_SSID, WIFI_AP_PASSWORD, WiFi.softAPIP().toString().c_str());
   }
 
-  server.on("/", HTTP_GET, []() { server.send(200, "text/html", INDEX_HTML); });
-  server.on("/wifi", HTTP_GET, []() { server.send(200, "text/html", WIFI_HTML); });
-  server.on("/wifi", HTTP_POST, handleWifiPost);
-  server.onNotFound([]() { server.sendHeader("Location", "/"); server.send(302, "text/plain", ""); });
-  server.begin();
-  ws.begin();
-  ws.onEvent(wsEvent);
+  httpServer.on("/", HTTP_GET, []() { httpServer.send(200, "text/html", INDEX_HTML); });
+  httpServer.on("/wifi", HTTP_GET, []() { httpServer.send(200, "text/html", WIFI_HTML); });
+  httpServer.on("/wifi", HTTP_POST, handleWifiConfigPost);
+  httpServer.onNotFound([]() {
+    httpServer.sendHeader("Location", "/");
+    httpServer.send(302, "text/plain", "");
+  });
+  httpServer.begin();
 
-  uint32_t lastPush = 0;
+  webSocketServer.begin();
+  webSocketServer.onEvent(handleWebSocketEvent);
+
+  uint32_t lastTelemetryMs = 0;
   for (;;) {
-    server.handleClient();
-    ws.loop();
-    if (millis() - lastPush >= 200) {
-      lastPush = millis();
-      Status s = getStatus();
-      Config k = getCfg();
-      char b[280];
-      snprintf(b, sizeof b,
+    httpServer.handleClient();
+    webSocketServer.loop();
+    if (millis() - lastTelemetryMs >= 200) {
+      lastTelemetryMs = millis();
+      MotorStatus  statusSnapshot = getMotorStatusCopy();
+      SystemConfig configSnapshot = getConfigCopy();
+      char         jsonPayload[280];
+      snprintf(jsonPayload, sizeof(jsonPayload),
                "{\"t\":%lu,\"sp\":%.1f,\"rpm\":%.2f,\"pwm\":%d,\"kp\":%.3f,\"ki\":%.3f,\"kd\":%.3f,"
                "\"per\":%lu,\"jit\":%lu,\"net\":\"%s\",\"v\":%u,\"d\":%u,\"q\":%u}",
-               (unsigned long)millis(), s.sp, s.rpm, s.pwm, k.kp, k.ki, k.kd,
-               (unsigned long)lastPeriodUs, (unsigned long)maxJitterUs, apMode ? "AP" : "STA",
-               (unsigned)curVariant, (unsigned)dirRev, (unsigned)dirReq);
-      ws.broadcastTXT(b);
+               (unsigned long)millis(),
+               statusSnapshot.setpointRpm, statusSnapshot.currentRpm, statusSnapshot.pwmDuty,
+               configSnapshot.kp, configSnapshot.ki, configSnapshot.kd,
+               (unsigned long)pidLastPeriodUs, (unsigned long)pidMaxJitterUs,
+               isAccessPointMode ? "AP" : "STA",
+               (unsigned)activeVariantIndex,
+               (unsigned)isDirectionReverse,
+               (unsigned)requestedDirectionReverse);
+      webSocketServer.broadcastTXT(jsonPayload);
     }
     vTaskDelay(pdMS_TO_TICKS(2));
   }
 }
 
-// ===================== Setup =====================
+// ===================== Setup & Loop =====================
 void setup() {
   // Matikan display dan motor sedini mungkin
-  for (int i = 0; i < 8; i++) { pinMode(SEG_PINS[i], OUTPUT); digitalWrite(SEG_PINS[i], SEG_OFF); }
-  for (int i = 0; i < 4; i++) { pinMode(DIG_PINS[i], OUTPUT); digitalWrite(DIG_PINS[i], DIG_OFF); }
-  pinMode(PIN_IN1, OUTPUT);
-  pinMode(PIN_IN2, OUTPUT);
-  digitalWrite(PIN_IN1, HIGH);   // arah maju; tukar jika motor berputar terbalik
-  digitalWrite(PIN_IN2, LOW);
-  pwmInit();
-  pwmWrite(0);
+  for (int i = 0; i < 8; i++) {
+    pinMode(SEGMENT_PINS[i], OUTPUT);
+    digitalWrite(SEGMENT_PINS[i], SEGMENT_OFF);
+  }
+  for (int i = 0; i < 4; i++) {
+    pinMode(DIGIT_PINS[i], OUTPUT);
+    digitalWrite(DIGIT_PINS[i], DIGIT_OFF);
+  }
+
+  pinMode(PIN_MOTOR_IN1, OUTPUT);
+  pinMode(PIN_MOTOR_IN2, OUTPUT);
+  digitalWrite(PIN_MOTOR_IN1, HIGH);   // Arah maju; tukar jika motor berputar terbalik
+  digitalWrite(PIN_MOTOR_IN2, LOW);
+  initMotorPwm();
+  writeMotorPwm(0);
 
   Serial.begin(115200);
   delay(200);
   Serial.println("\n=== Motor PID ESP32 + FreeRTOS ===");
 
-  cfgMutex = xSemaphoreCreateMutex();
+  configMutex = xSemaphoreCreateMutex();
 
-  // Tombol: GPIO34/35 tidak punya pull-up internal (wajib pull-up 10k eksternal),
+  // Tombol: GPIO34/35/36/39 tidak punya pull-up internal (wajib pull-up 10k eksternal),
   // GPIO di bawah 34 memakai pull-up internal
-  for (int i = 0; i < NUM_BTNS; i++) {
-    pinMode(BTN_PINS[i], BTN_PINS[i] < 34 ? INPUT_PULLUP : INPUT);
-    attachInterrupt(BTN_PINS[i], btnISR, CHANGE);
+  for (int i = 0; i < BUTTON_COUNT; i++) {
+    pinMode(BUTTON_PINS[i], BUTTON_PINS[i] < 34 ? INPUT_PULLUP : INPUT);
+    attachInterrupt(BUTTON_PINS[i], buttonIsr, CHANGE);
   }
 
   // Encoder
-  pinMode(PIN_ENC_A, INPUT_PULLUP);
-  pinMode(PIN_ENC_B, INPUT_PULLUP);
-  encPrev = (digitalRead(PIN_ENC_A) << 1) | digitalRead(PIN_ENC_B);
-  attachInterrupt(PIN_ENC_A, encISR, CHANGE);
-  attachInterrupt(PIN_ENC_B, encISR, CHANGE);
+  pinMode(PIN_ENCODER_A, INPUT_PULLUP);
+  pinMode(PIN_ENCODER_B, INPUT_PULLUP);
+  encoderPrevState = (digitalRead(PIN_ENCODER_A) << 1) | digitalRead(PIN_ENCODER_B);
+  attachInterrupt(PIN_ENCODER_A, encoderIsr, CHANGE);
+  attachInterrupt(PIN_ENCODER_B, encoderIsr, CHANGE);
 
-  loadConfig();
+  loadConfigFromFlash();
 
   // Tahan MODE saat menyalakan/reset untuk menghapus WiFi dan masuk mode AP
-  if (digitalRead(PIN_BTN_MODE) == LOW) {
-    cfg.ssid[0] = 0; cfg.pass[0] = 0;
-    saveConfigNow();
+  if (digitalRead(PIN_BUTTON_MODE) == LOW) {
+    systemConfig.wifiSsid[0]     = 0;
+    systemConfig.wifiPassword[0] = 0;
+    saveConfigToFlash();
     Serial.println("Tombol MODE ditahan saat boot: kredensial WiFi dihapus.");
   }
 
-  xTaskCreatePinnedToCore(taskPID,     "PID",  4096, NULL, 5, &hPID,  1);
-  xTaskCreatePinnedToCore(taskButton,  "BTN",  3072, NULL, 4, &hBtn,  1);
-  xTaskCreatePinnedToCore(taskDisplay, "DISP", 3072, NULL, 3, &hDisp, 1);
-  xTaskCreatePinnedToCore(taskUART,    "UART", 4096, NULL, 2, &hUART, 1);
-  xTaskCreatePinnedToCore(taskConfig,  "CFG",  4096, NULL, 1, &hCfg,  1);
-  xTaskCreatePinnedToCore(taskWeb,     "WEB",  8192, NULL, 1, &hWeb,  0);
+  xTaskCreatePinnedToCore(pidControlTask,        "PID",  4096, NULL, 5, &pidTaskHandle,     1);
+  xTaskCreatePinnedToCore(buttonInputTask,       "BTN",  3072, NULL, 4, &buttonTaskHandle,  1);
+  xTaskCreatePinnedToCore(displayMultiplexTask,  "DISP", 3072, NULL, 3, &displayTaskHandle, 1);
+  xTaskCreatePinnedToCore(uartCliTask,           "UART", 4096, NULL, 2, &uartTaskHandle,    1);
+  xTaskCreatePinnedToCore(configPersistenceTask, "CFG",  4096, NULL, 1, &configTaskHandle,  1);
+  xTaskCreatePinnedToCore(webServerTask,         "WEB",  8192, NULL, 1, &webTaskHandle,     0);
 
   Serial.println("Ketik HELP untuk daftar perintah.");
 }
 
 void loop() {
-  vTaskDelete(NULL);   // semua pekerjaan dilakukan di task FreeRTOS
+  vTaskDelete(NULL);   // Semua pekerjaan dilakukan di task FreeRTOS
 }

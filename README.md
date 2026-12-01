@@ -7,25 +7,25 @@ Closed-loop DC motor speed control system built on **ESP32** and **FreeRTOS**, f
 ## Features
 
 - **Real-Time PID Control (50 Hz / 20 ms)**
-  - Low-pass filtered RPM measurement (`RPM_ALPHA = 0.3`).
+  - Low-pass filtered RPM measurement (`RPM_FILTER_ALPHA = 0.3`).
   - Derivative-on-measurement (`D = -Kd * d(RPM)/dt`) to avoid derivative kick on setpoint changes.
-  - Conditional-integration anti-windup clamped to `[0, maxPwm]` (10-bit PWM at 5 kHz, `0..1023`).
+  - Conditional-integration anti-windup clamped to `[0, maxPwmDuty]` (10-bit PWM at 5 kHz, `0..1023`).
 - **4x Quadrature Encoder Decoding**
-  - Fast `IRAM_ATTR` interrupt handler reading `GPIO_IN_REG` directly with a 16-state lookup table (`QDEC`).
+  - Fast `IRAM_ATTR` interrupt handler (`encoderIsr`) reading `GPIO_IN_REG` directly with a 16-state lookup table (`QUADRATURE_DECODE_TABLE`).
 - **Safe Direction Reversal**
-  - Triggerable via the Web Dashboard, `DIR` CLI command, or an optional physical button (`GPIO36`).
-  - Automatically cuts PWM to `0` and waits for the motor to stop (`400 ms` minimum, up to `3000 ms` timeout or `RPM < 3`) before toggling L298N `IN1`/`IN2`. Direction always resets to Forward on reboot.
+  - Triggerable via the Web Dashboard, `DIR` CLI command, or an optional physical button (`PIN_BUTTON_DIR` on `GPIO36`).
+  - Automatically cuts PWM to `0` and waits for the motor to stop (`DIR_CHANGE_MIN_STOP_MS = 400 ms`, up to `DIR_CHANGE_MAX_STOP_MS = 3000 ms` or `RPM < 3`) before toggling L298N `IN1`/`IN2`. Direction always resets to Forward on reboot.
 - **On-Device Interface (7-Segment + Push Buttons)**
-  - Direct GPIO multiplexed 4-digit 7-segment display (configurable for Common Cathode/Anode and with/without digit driver transistors).
-  - Edit `SP`, `KP`, `KI`, and `KD` directly on hardware, or cycle built-in PID demo presets.
+  - Direct GPIO multiplexed 4-digit 7-segment display (configurable via `DISPLAY_COMMON_ANODE` and `DISPLAY_USE_TRANSISTOR`).
+  - Edit `SP`, `KP`, `KI`, and `KD` directly on hardware, or cycle built-in PID demo presets (`PID_VARIANTS`).
 - **Real-Time WiFi Web Dashboard & WebSockets**
   - Embedded web UI (`http://<ip>` or `http://motorpid.local`) streaming telemetry at 5 Hz over WebSocket port `81`.
   - Live 30-second RPM vs. Setpoint chart, dark/light theme toggle, quick setpoint presets, PID tuning inputs, demo variant buttons, automatic step-response analyzer (rise time to 90%, overshoot %, ±5% settling time, steady-state error), FreeRTOS stats, and CSV export.
-  - Automatic Access Point fallback (`MotorPID-Setup` / `motorpid123`) with a `/wifi` setup page.
+  - Automatic Access Point fallback (`WIFI_AP_SSID = "MotorPID-Setup"` / `WIFI_AP_PASSWORD = "motorpid123"`) with a `/wifi` setup page.
 - **Persistent Configuration (NVS)**
-  - Saves PID gains, setpoint, `MAXPWM`, encoder `CPR`, and WiFi credentials to ESP32 flash (`Preferences`) with CRC-32 validation and a 2-second debounced auto-save.
+  - Saves `SystemConfig` (PID gains, setpoint, `maxPwmDuty`, `encoderCpr`, and WiFi credentials) to ESP32 flash (`Preferences`) with CRC-32 validation (`calculateCrc32`) and a 2-second debounced auto-save (`CONFIG_SAVE_DELAY_MS = 2000`).
 - **Multi-Core FreeRTOS Architecture**
-  - Time-critical control, encoder/button handling, display multiplexing, UART, and NVS persistence pinned to **Core 1**; WiFi, HTTP server, and WebSockets isolated on **Core 0**.
+  - Time-critical control, button handling, display multiplexing, UART CLI, and NVS persistence pinned to **Core 1**; WiFi, HTTP server, and WebSockets isolated on **Core 0**.
 
 ---
 
@@ -43,7 +43,13 @@ Kontrol--Mixer/
             └── main.cpp           # PlatformIO C++ entry point
 ```
 
-Both `motor_pid_esp32.ino` and `src/platformio/src/main.cpp` contain the same firmware and support both Arduino-ESP32 v2.x and v3.x LEDC PWM APIs.
+Both `motor_pid_esp32.ino` and `src/platformio/src/main.cpp` share the same standardized C++ codebase and support both Arduino-ESP32 v2.x and v3.x LEDC PWM APIs.
+
+### Code Naming Conventions
+
+- **Macros & compile-time constants:** `UPPER_SNAKE_CASE` (e.g., `PIN_MOTOR_ENA`, `PID_LOOP_PERIOD_MS`, `SEGMENT_PINS`, `PID_VARIANTS`)
+- **Types (`struct` / `enum`):** `PascalCase` (e.g., `SystemConfig`, `MotorStatus`, `PidVariant`, `ButtonState`, `UiMode`)
+- **Variables, struct fields & functions:** `camelCase` with descriptive verb-noun function names and `is*` prefixes for boolean flags (e.g., `systemConfig`, `isConfigDirty`, `pidControlTask`, `saveConfigToFlash`)
 
 ---
 
@@ -63,35 +69,35 @@ Both `motor_pid_esp32.ino` and `src/platformio/src/main.cpp` contain the same fi
 
 #### Motor Driver (L298N) & Encoder
 
-| Signal | ESP32 GPIO | Notes |
+| Macro | ESP32 GPIO | Notes |
 | :--- | :---: | :--- |
-| `PIN_ENA` | `2` | L298N `ENA` PWM (5 kHz, 10-bit); remove `ENA` jumper |
-| `PIN_IN1` | `26` | L298N `IN1` |
-| `PIN_IN2` | `27` | L298N `IN2` |
-| `PIN_ENC_A` | `18` | Hall encoder channel A (`INPUT_PULLUP`, yellow wire) |
-| `PIN_ENC_B` | `19` | Hall encoder channel B (`INPUT_PULLUP`, green wire) |
+| `PIN_MOTOR_ENA` | `2` | L298N `ENA` PWM (5 kHz, 10-bit); remove `ENA` jumper |
+| `PIN_MOTOR_IN1` | `26` | L298N `IN1` |
+| `PIN_MOTOR_IN2` | `27` | L298N `IN2` |
+| `PIN_ENCODER_A` | `18` | Hall encoder channel A (`INPUT_PULLUP`, yellow wire) |
+| `PIN_ENCODER_B` | `19` | Hall encoder channel B (`INPUT_PULLUP`, green wire) |
 
 #### Push Buttons (Active-LOW)
 
-| Button | ESP32 GPIO | Notes |
+| Macro | ESP32 GPIO | Notes |
 | :--- | :---: | :--- |
-| `PIN_BTN_MODE` | `34` | External 10 kΩ pull-up to `3V3` |
-| `PIN_BTN_UP` | `35` | External 10 kΩ pull-up to `3V3` |
-| `PIN_BTN_DOWN` | `39` (`VN`) | External 10 kΩ pull-up to `3V3` |
-| `PIN_BTN_DIR` | `36` (`VP`) | Optional (`#define USE_DIR_BUTTON 1`); external 10 kΩ pull-up to `3V3` |
+| `PIN_BUTTON_MODE` | `34` | External 10 kΩ pull-up to `3V3` |
+| `PIN_BUTTON_UP` | `35` | External 10 kΩ pull-up to `3V3` |
+| `PIN_BUTTON_DOWN` | `39` (`VN`) | External 10 kΩ pull-up to `3V3` |
+| `PIN_BUTTON_DIR` | `36` (`VP`) | Optional (`#define ENABLE_DIR_BUTTON 1`); external 10 kΩ pull-up to `3V3` |
 
 #### 4-Digit 7-Segment Display
 
-| Segment / Digit | ESP32 GPIO |
-| :--- | :---: |
-| Segments `A, B, C, D, E, F, G, DP` | `22, 5, 14, 4, 15, 21, 32, 13` |
-| Digits `DIG1, DIG2, DIG3, DIG4` | `23, 17, 16, 33` |
+| Constant | Segment / Digit | ESP32 GPIO |
+| :--- | :--- | :---: |
+| `SEGMENT_PINS[8]` | `A, B, C, D, E, F, G, DP` | `22, 5, 14, 4, 15, 21, 32, 13` |
+| `DIGIT_PINS[4]` | `DIG1, DIG2, DIG3, DIG4` | `23, 17, 16, 33` |
 
 To change display polarity or use digit-driver transistors, edit these macros near the top of the firmware:
 
 ```cpp
-#define COMMON_ANODE   0   // 0 = common cathode, 1 = common anode
-#define USE_TRANSISTOR 0   // 0 = direct GPIO, 1 = via transistor
+#define DISPLAY_COMMON_ANODE    0   // 0 = common cathode, 1 = common anode
+#define DISPLAY_USE_TRANSISTOR  0   // 0 = direct GPIO, 1 = via transistor
 ```
 
 ---
@@ -127,14 +133,14 @@ A standalone PlatformIO project is provided in `src/platformio/`.
 
 ## FreeRTOS Task Architecture
 
-| Task | Function | Core | Priority | Stack (bytes) | Responsibility |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| `PID` | `taskPID` | 1 | 5 | 4096 | 20 ms deterministic PID loop, RPM filtering, safe direction switching |
-| `BTN` | `taskButton` | 1 | 4 | 3072 | Interrupt-woken button debouncing (30 ms), short/long press & auto-repeat |
-| `DISP` | `taskDisplay` | 1 | 3 | 3072 | 2 ms 7-segment digit multiplexing (100 ms display content refresh) |
-| `UART` | `taskUART` | 1 | 2 | 4096 | 115200 baud CLI command parser & raw button monitor (`BTNMON`) |
-| `CFG` | `taskConfig` | 1 | 1 | 4096 | Debounced NVS flash writes (`SAVE_DELAY_MS = 2000`) & scheduled reboot |
-| `WEB` | `taskWeb` | 0 | 1 | 8192 | WiFi STA/AP setup, mDNS, HTTP server (port 80), WebSocket telemetry (port 81) |
+| Task Name | Function | Task Handle | Core | Priority | Stack (bytes) | Responsibility |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `PID` | `pidControlTask` | `pidTaskHandle` | 1 | 5 | 4096 | 20 ms deterministic PID loop, RPM filtering, safe direction switching |
+| `BTN` | `buttonInputTask` | `buttonTaskHandle` | 1 | 4 | 3072 | Interrupt-woken button debouncing (30 ms), short/long press & auto-repeat |
+| `DISP` | `displayMultiplexTask` | `displayTaskHandle` | 1 | 3 | 3072 | 2 ms 7-segment digit multiplexing (100 ms display content refresh) |
+| `UART` | `uartCliTask` | `uartTaskHandle` | 1 | 2 | 4096 | 115200 baud CLI command parser & raw button monitor (`BTNMON`) |
+| `CFG` | `configPersistenceTask` | `configTaskHandle` | 1 | 1 | 4096 | Debounced NVS flash writes (`CONFIG_SAVE_DELAY_MS = 2000`) & scheduled reboot |
+| `WEB` | `webServerTask` | `webTaskHandle` | 0 | 1 | 8192 | WiFi STA/AP setup, mDNS, HTTP server (port 80), WebSocket telemetry (port 81) |
 
 ---
 
@@ -142,16 +148,16 @@ A standalone PlatformIO project is provided in `src/platformio/`.
 
 ### 1. Physical Buttons & 7-Segment Display
 
-- **RUN Mode (default):**
+- **RUN Mode (`UI_MODE_RUN`, default):**
   - Display shows current motor speed in **RPM**.
   - **UP / DOWN**: Cycle through PID demo variants `1..4` (briefly displays `A  1` .. `A  4`).
-  - **DIR** (if enabled): Reverses rotation direction safely (briefly displays `d  F` for Forward or `d  r` for Reverse).
-  - **Short-press MODE**: Enter **EDIT Mode**.
-- **EDIT Mode:**
+  - **DIR** (if `ENABLE_DIR_BUTTON` is `1`): Reverses rotation direction safely (briefly displays `d  F` for Forward or `d  r` for Reverse).
+  - **Short-press MODE**: Enter **EDIT Mode** (`UI_MODE_EDIT`).
+- **EDIT Mode (`UI_MODE_EDIT`):**
   - **Short-press MODE**: Cycle parameter `SP` → `P` (`KP`) → `I` (`KI`) → `d` (`KD`).
-  - **UP / DOWN**: Increment/decrement selected parameter (step sizes: `SP: 1`, `KP: 0.1`, `KI: 0.5`, `KD: 0.01`). Hold for `> 500 ms` to auto-repeat every `80 ms`.
-  - **Long-press MODE (≥ 1.5 s)**: Exit EDIT Mode and save immediately to NVS flash.
-  - Automatically returns to RUN Mode after `15 s` of inactivity.
+  - **UP / DOWN**: Increment/decrement selected parameter (`PARAM_STEPS`: `SP: 1`, `KP: 0.1`, `KI: 0.5`, `KD: 0.01`). Hold for `> 500 ms` (`BUTTON_REPEAT_DELAY_MS`) to auto-repeat every `80 ms` (`BUTTON_REPEAT_INTERVAL_MS`).
+  - **Long-press MODE (≥ 1.5 s, `BUTTON_LONG_PRESS_MS`)**: Exit EDIT Mode and save immediately to NVS flash.
+  - Automatically returns to RUN Mode after `15 s` (`UI_EDIT_TIMEOUT_MS`) of inactivity.
 - **WiFi Factory Reset on Boot:**
   - Hold **MODE** while powering on or pressing Reset to clear saved WiFi credentials and boot into Access Point mode.
 
@@ -166,7 +172,7 @@ A standalone PlatformIO project is provided in `src/platformio/`.
 
 ### 3. UART & WebSocket CLI Commands
 
-All commands work identically over UART (`115200` baud, press Enter) and via WebSocket text messages.
+All commands work identically over UART (`115200` baud, press Enter) and via WebSocket text messages (`processCommand`).
 
 | Command | Description |
 | :--- | :--- |
@@ -182,14 +188,14 @@ All commands work identically over UART (`115200` baud, press Enter) and via Web
 | `DIR [FWD\|REV]` | Toggle motor direction, or set explicitly (`FWD`/`F`/`MAJU`, `REV`/`R`/`MUNDUR`) |
 | `VAR [1..4]` | List PID demo variants (no arg) or apply variant `1..4` (does not auto-save or alter `SP`) |
 | `OPEN <0..1023>\|OFF` | Bypass PID with a fixed open-loop PWM duty cycle, or `OPEN OFF` to resume PID |
-| `ENC` | Read cumulative quadrature encoder tick count (`encTotal`) |
+| `ENC` | Read cumulative quadrature encoder tick count (`encoderTotalTicks`) |
 | `ENCZERO` | Reset cumulative encoder tick count to `0` |
 | `BTNMON` | Toggle raw button state logging on Serial (every `300 ms`) |
 | `STATS` | Print PID loop period, max jitter (µs), FreeRTOS stack high-water marks, free heap, uptime, and WiFi IP |
 
 ### 4. Built-in PID Demo Variants
 
-Editable in the `VARIANTS` table in the source code:
+Editable in the `PID_VARIANTS` table in the source code:
 
 | Variant | Name | `Kp` | `Ki` | `Kd` | Expected Behavior |
 | :---: | :--- | :---: | :---: | :---: | :--- |
@@ -200,7 +206,7 @@ Editable in the `VARIANTS` table in the source code:
 
 ### 5. Encoder CPR Calibration
 
-The default `CPR` is `1980` (`11 PPR × 4 quadrature × ~45 gear ratio`). To calibrate for your specific gearmotor:
+The default `encoderCpr` is `1980` (`11 PPR × 4 quadrature × ~45 gear ratio`). To calibrate for your specific gearmotor:
 
 1. Ensure the motor is stopped (`SET SP 0`).
 2. Send `ENCZERO`.
