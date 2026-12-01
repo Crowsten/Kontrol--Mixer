@@ -45,13 +45,6 @@ Kontrol--Mixer/
 
 Both `motor_pid_esp32.ino` and `src/platformio/src/main.cpp` share the same standardized C++ codebase and support both Arduino-ESP32 v2.x and v3.x LEDC PWM APIs.
 
-### Code Naming Conventions
-
-- **Macros & compile-time constants:** `UPPER_SNAKE_CASE` (e.g., `PIN_MOTOR_ENA`, `PID_LOOP_PERIOD_MS`, `SEGMENT_PINS`, `PID_PROFILES`)
-- **Types (`struct` / `enum`):** `PascalCase` (e.g., `SystemConfig`, `MotorStatus`, `PidProfile`, `ButtonState`, `UiMode`)
-- **Variables, struct fields & functions:** `camelCase` with descriptive verb-noun function names and `is*` prefixes for boolean flags (e.g., `systemConfig`, `isConfigDirty`, `pidControlTask`, `saveConfigToFlash`)
-
----
 
 ## Hardware & Wiring
 
