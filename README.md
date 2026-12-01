@@ -6,7 +6,7 @@ Sistem kendali kecepatan motor DC *closed-loop* yang dibangun di atas **ESP32** 
 
 ## Fitur
 
-- **Kendali PID Waktu Nyata (50 Hz / 20 ms)**
+- **Kendali PID Real Time (50 Hz / 20 ms)**
   - Pengukuran RPM terfilter *low-pass* (`RPM_FILTER_ALPHA = 0.3`).
   - *Derivative-on-measurement* (`D = -Kd * d(RPM)/dt`) untuk menghindari lonjakan derivatif (*derivative kick*) saat terjadi perubahan *setpoint*.
   - *Anti-windup* integrasi bersyarat yang dibatasi pada rentang `[0, maxPwmDuty]` (PWM 10-bit pada frekuensi 5 kHz, `0..1023`).
@@ -15,7 +15,7 @@ Sistem kendali kecepatan motor DC *closed-loop* yang dibangun di atas **ESP32** 
 - **Pembalikan Arah Putaran yang Aman**
   - Dapat dipicu melalui Dasbor Web, perintah CLI `DIR`, atau tombol fisik opsional (`PIN_BUTTON_DIR` pada `GPIO36`).
   - Otomatis memutus PWM ke `0` dan menunggu motor berhenti (`DIR_CHANGE_MIN_STOP_MS = 400 ms`, hingga `DIR_CHANGE_MAX_STOP_MS = 3000 ms` atau `RPM < 3`) sebelum mengubah logika `IN1`/`IN2` pada L298N. Arah putaran selalu diatur ulang ke Maju (*Forward*) saat perangkat melakukan *reboot*.
-- **Antarmuka Pada Perangkat (7-Segmen + Tombol Tekan)**
+- **Antarmuka Pada Perangkat (7-Segmen + Tombol )**
   - Layar 7-segmen 4-digit yang di-*multiplex* langsung melalui GPIO (dapat dikonfigurasi melalui `DISPLAY_COMMON_ANODE` dan `DISPLAY_USE_TRANSISTOR`).
   - Ubah nilai `SP`, `KP`, `KI`, dan `KD` langsung pada perangkat keras, atau pilih profil *tuning* PID bawaan (`PID_PROFILES`).
 - **Dasbor Web WiFi & WebSocket Waktu Nyata**
